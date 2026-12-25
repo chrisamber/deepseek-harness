@@ -1,0 +1,28 @@
+# Bilingual-pair consistency record for 2026-11-15-client-config-sync-migration.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/architecture/2026-11-15-client-config-sync-migration.md
+/agent-note-migrate-existing-browser-configuration-reads-to-configuration-sync:
+  en: 2eff35244051d0c0
+  zh: fa29cc9160f382a5
+/agent-note-migrate-existing-browser-configuration-reads-to-configuration-sync/problem:
+  en: 3be7d654327df236
+  zh: 678e784dbed52f3d
+/agent-note-migrate-existing-browser-configuration-reads-to-configuration-sync/decision:
+  en: 691a9af82c10f950
+  zh: 165089af8eef6ff9
+/agent-note-migrate-existing-browser-configuration-reads-to-configuration-sync/decision/inventory:
+  en: 7ec1c7efbd1e7e6d
+  zh: 26b31425b6c3f046
+/agent-note-migrate-existing-browser-configuration-reads-to-configuration-sync/decision/migration-rules:
+  en: e67b2605188cb878
+  zh: 2c763a3b38997c28
+/agent-note-migrate-existing-browser-configuration-reads-to-configuration-sync/verification:
+  en: 008c5f6dfbd8e4b0
+  zh: 9b8f551f5ebab0a4
+/agent-note-migrate-existing-browser-configuration-reads-to-configuration-sync/alternatives-considered:
+  en: 2cb392fbfb397c3f
+  zh: d9898fd5deaea3e4
+/agent-note-migrate-existing-browser-configuration-reads-to-configuration-sync/consequences:
+  en: 63ac1c279f35ca80
+  zh: a1238a08adf416d3
