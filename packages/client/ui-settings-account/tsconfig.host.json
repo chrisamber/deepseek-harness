@@ -7,9 +7,9 @@
   },
   "files": [
     "src/index.ts",
-    "src/config.ts",
     "src/contact-config.ts",
-    "src/onboarding-settings.ts"
+    "src/onboarding-settings.ts",
+    "src/types.ts"
   ],
   "references": [
     {

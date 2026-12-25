@@ -6,6 +6,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { TaskCard } from '../src/client/TaskCard.tsx'
 import { en, dictionaries } from '../src/client/locales.ts'
 import type { TimelineKey } from '../src/client/locales.ts'
+import type { ProgressPrecision } from '../src/policy.ts'
 import { taskReceiptSchema } from '../src/records.ts'
 
 vi.mock('@deepseek-ai/dsh-client-ui-primitives/client', () => ({
@@ -83,7 +84,7 @@ function useDisclosure() {
 }
 const { zh } = dictionaries
 
-function props(meta: unknown = { timeline: receipt }, language: 'en' | 'zh' = 'en') {
+function props(meta: unknown = { timeline: receipt }, language: 'en' | 'zh' = 'en', decimals: ProgressPrecision = 2) {
   const dict = language === 'zh' ? zh : en
   return {
     phase: 'result',
@@ -91,7 +92,7 @@ function props(meta: unknown = { timeline: receipt }, language: 'en' | 'zh' = 'e
     openTask,
     useDisclosure,
     useLocale: (selector: (value: { active: string }) => unknown) => selector({ active: 'en' }),
-    useSettings: (selector: (value: unknown) => unknown) => selector({ value: { progressDecimals: 2 } }),
+    useProgressDecimals: (selector: (value: ProgressPrecision | undefined) => unknown) => selector(decimals),
     t: (key: TimelineKey, params?: Record<string, unknown>) =>
       Object.entries(params ?? {}).reduce(
         (text, [name, value]) => text.replaceAll(`{${name}}`, String(value)),
@@ -108,10 +109,8 @@ describe('conversation task cards', () => {
     const updated = { ...receipt, previousAt: receipt.at - 7200000,
       tasks: receipt.tasks.map(task => ({ ...task, status: 'active', note: '' })) }
     const base = props({ timeline: updated })
-    const loading: typeof base.useSettings = selector => selector({
-      status: 'loading', value: undefined, writable: false, revision: undefined, base: {}, user: {},
-    })
-    const { rerender } = render(<TaskCard {...base} useSettings={loading} />)
+    const absent: typeof base.useProgressDecimals = selector => selector(undefined)
+    const { rerender } = render(<TaskCard {...base} useProgressDecimals={absent} />)
     expand()
     expect(screen.getByText(/2 hour.*since/)).toBeTruthy()
     expect(screen.getByRole('button', { name: /Save changes · Active/ }).hasAttribute('aria-describedby')).toBe(false)
@@ -122,6 +121,11 @@ describe('conversation task cards', () => {
     expect(inspect).toHaveBeenCalledOnce()
     rerender(<TaskCard {...base} phase="start" block={{} as never} />)
     expect(screen.getByRole<HTMLButtonElement>('button', { name: en.taskUpdatePending }).disabled).toBe(true)
+  })
+  it('uses the synced decimal precision in recorded progress', () => {
+    render(<TaskCard {...props({ timeline: receipt }, 'en', 3)} />)
+    expand()
+    expect(screen.getByLabelText(`${en.progress}: 43.500% → 61.000%`)).toBeDefined()
   })
   it('uses fixed recorded progress, inline notes, parent context and elapsed time across midnight', () => {
     const { container, rerender } = render(<TaskCard {...props({ timeline: receipt }, 'zh')} />)

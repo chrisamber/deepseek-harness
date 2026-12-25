@@ -21,6 +21,7 @@ import { apply as applyChat, inject as injectChat } from '@deepseek-ai/dsh-clien
 import type { ChatSettings, TranscriptViewMode } from '@deepseek-ai/dsh-client-ui-chat/src/chat-settings.ts'
 import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import { apply as applyTool, inject as injectTool } from '../src/client/apply.ts'
+import { syncedChatConfig } from '../../ui-chat/tests/synced-chat-config.ts'
 import { toolChatSnapshot } from './tool-fixtures.client.ts'
 
 const SID = 's1' as SessionId
@@ -110,10 +111,11 @@ const ROOT_CHILDREN = {
  * Same real-stack bench as the toolview-slot spec: renderer, Chat target, and
  * Tool registrations; fakes only at service boundaries.
  * @param fixture - Chat target and Session activity supplied by the test.
- * @param transcriptView - saved work-details mode; omitted, Chat uses its Web default.
+ * @param transcriptView - Host-synced work-details mode; omitted, Chat uses its Web default.
  */
 async function bench(fixture: { snapshot: ChatSnapshot; running: boolean }, transcriptView?: TranscriptViewMode) {
   const runtime = await SlotTestRuntime.create()
+  const synced = syncedChatConfig(transcriptView === undefined ? {} : { transcriptView })
   runtime.ctx.provide('fileDrag', { actions: { prepare: async () => ({ start: () => true, release: () => {} }), reportFailure: () => {} }, read: () => undefined } satisfies import('@deepseek-ai/cordis').Context['fileDrag'])
   runtimes.push(runtime)
   const ctx = runtime.ctx
@@ -123,7 +125,6 @@ async function bench(fixture: { snapshot: ChatSnapshot; running: boolean }, tran
   const views = new ConversationViewRegistry(ctx)
   ctx.provide('connection', { state: createSnapshotStore('connected') } as never)
   const chatSettings = stubConfigForm<Partial<ChatSettings>>()
-  if (transcriptView !== undefined) chatSettings.publish({ status: 'ready', value: { transcriptView } })
   ctx.provide('configForms', {
     developerTools: { enabled: createSnapshotStore(true) },
     get: (namespace: string) => namespace === 'ui-chat' ? chatSettings.scope : stubConfigForm().scope,
@@ -161,9 +162,9 @@ async function bench(fixture: { snapshot: ChatSnapshot; running: boolean }, tran
   await runtime.mount({ inject: [...injectMenus], apply: applyMenus }, syncedConfig({ resolutionTimeoutMs: 1000 }))
 
   await runtime.root.declare(ROOT_CHILDREN, AppRoot)
-  await runtime.mount({ inject: [...injectChat], apply: applyChat })
+  await runtime.mount({ inject: [...injectChat], apply: applyChat }, synced.config)
   await runtime.mount({ inject: [...injectTool], apply: applyTool })
-  return { runtime, layout, open, sidebarRight, chatSettings }
+  return { runtime, layout, open, sidebarRight, synced }
 }
 
 function mountApp(runtime: SlotTestRuntime) {
@@ -495,7 +496,7 @@ describe('program sub-calls through the real chat machinery', () => {
     const view = mountApp(b.runtime)
     const header = view.container.querySelector('[data-program-call] [data-disclosure-row]')!
     const showMode = (transcriptView: TranscriptViewMode) => {
-      act(() => { b.chatSettings.publish({ value: { transcriptView } }) })
+      act(() => { b.synced.set({ transcriptView }) })
     }
     const listedSubCalls = () => view.container.querySelectorAll('[data-subcalls] [data-chat-call-id]')
     expect(listedSubCalls()).toHaveLength(2)

@@ -10,17 +10,26 @@ import type {
   ThemeTokenOverrides,
 } from '@deepseek-ai/dsh-client-ui-theme/client'
 import { ThemeRuntime } from '@deepseek-ai/dsh-client-ui-theme/client'
+import { syncedThemeConfig, type SyncedThemeConfig } from './synced-theme-config.ts'
 
-const make = (host = stubConfigForm<ThemeSettings>()): {
+const SECTION: ThemeSettings = {
+  preference: 'system', fontSize: 14, codeFontSize: 11, terminalFontSize: 13,
+  textFontFamily: '', codeFontFamily: '', terminalFontFamily: '',
+}
+
+const make = (initial: Partial<ThemeSettings> = {}): {
   ctx: Context
   theme: ThemeRuntime
   events: ThemeSnapshot[]
   host: StubConfigForm<ThemeSettings>
+  synced: SyncedThemeConfig
 } => {
   const ctx = new Context()
   const events: ThemeSnapshot[] = []
   ctx.on('theme/change', (snapshot) => { events.push(snapshot) })
-  return { ctx, theme: new ThemeRuntime(ctx, host.scope), events, host }
+  const host = stubConfigForm<ThemeSettings>()
+  const synced = syncedThemeConfig(initial)
+  return { ctx, theme: new ThemeRuntime(ctx, host.scope, synced.config), events, host, synced }
 }
 
 describe('ThemeRuntime', () => {
@@ -40,14 +49,11 @@ describe('ThemeRuntime', () => {
       if (row.kind === 'script') runInNewContext(row.text, { document })
     }
     try {
-      const { theme, host, events } = make()
+      const { theme, host, events, synced } = make()
       expect(theme.getTheme().preference).toBe(preference)
       expect({ preference: theme.getTheme().preference, palette: theme.getTheme().active.colorScheme }).toMatchSnapshot()
       expect(events).toEqual([])
-      host.publish({ status: 'ready', value: {
-        preference: 'light', fontSize: 14, codeFontSize: 13, terminalFontSize: 13,
-        textFontFamily: '', codeFontFamily: '', terminalFontFamily: '',
-      }, revision: 1, writable: true })
+      synced.set({ ...SECTION, preference: 'light', codeFontSize: 13 })
       expect(theme.getTheme().preference).toBe('light')
       expect(host.set).not.toHaveBeenCalled()
     } finally {
@@ -122,8 +128,8 @@ describe('ThemeRuntime', () => {
   })
 
   it('adopts a published Host font size without writing it back', () => {
-    const { theme, events, host } = make()
-    host.publish({ status: 'ready', value: { preference: 'system', fontSize: 12, codeFontSize: 15, terminalFontSize: 18, textFontFamily: '', codeFontFamily: '', terminalFontFamily: '' }, revision: 1, writable: true })
+    const { theme, events, host, synced } = make()
+    synced.set({ ...SECTION, fontSize: 12, codeFontSize: 15, terminalFontSize: 18 })
     expect(theme.getTheme().fontSizes).toEqual({ text: 12, code: 15, terminal: 18 })
     expect(events).toHaveLength(1)
     expect(host.set).not.toHaveBeenCalled()
@@ -152,11 +158,11 @@ describe('ThemeRuntime', () => {
   })
 
   it('adopts published Host font lists, normalizing hand-edited values, without writing them back', () => {
-    const { theme, events, host } = make()
-    host.publish({ status: 'ready', value: { preference: 'system', fontSize: 14, codeFontSize: 11, terminalFontSize: 13, textFontFamily: 'Inter', codeFontFamily: '"Fira Code"', terminalFontFamily: '' }, revision: 1, writable: true })
+    const { theme, events, host, synced } = make()
+    synced.set({ ...SECTION, textFontFamily: 'Inter', codeFontFamily: '"Fira Code"' })
     expect(theme.getTheme().fontFamilies).toEqual({ text: '"Inter"', code: '"Fira Code"', terminal: '' })
     expect(events).toHaveLength(1)
-    host.publish({ value: { preference: 'system', fontSize: 14, codeFontSize: 11, terminalFontSize: 13, textFontFamily: '"Inter"', codeFontFamily: 'Fira Code', terminalFontFamily: '' }, revision: 2 })
+    synced.set({ ...SECTION, textFontFamily: '"Inter"', codeFontFamily: 'Fira Code' })
     expect(events).toHaveLength(1)
     expect(host.set).not.toHaveBeenCalled()
   })
@@ -178,34 +184,31 @@ describe('ThemeRuntime', () => {
   })
 
   it('adopts a published Host section without writing it back', () => {
-    const { theme, events, host } = make()
-    host.publish({ status: 'ready', value: { preference: 'dark', fontSize: 14, codeFontSize: 11, terminalFontSize: 13, textFontFamily: '', codeFontFamily: '', terminalFontFamily: '' }, revision: 1, writable: true })
+    const { theme, events, host, synced } = make()
+    synced.set({ ...SECTION, preference: 'dark' })
     expect(theme.getTheme().preference).toBe('dark')
     expect(events).toHaveLength(1)
     expect(host.set).not.toHaveBeenCalled()
-    host.publish({ value: { preference: 'dark', fontSize: 14, codeFontSize: 11, terminalFontSize: 13, textFontFamily: '', codeFontFamily: '', terminalFontFamily: '' }, revision: 2 })
+    synced.set({ ...SECTION, preference: 'dark' })
     expect(events).toHaveLength(1)
   })
 
-  it('holds its own changes while writes are pending, then converges on the durable section', async () => {
-    const { theme, host } = make()
-    const section = { preference: 'system' as const, fontSize: 14, codeFontSize: 11, terminalFontSize: 13, textFontFamily: '', codeFontFamily: '', terminalFontFamily: '' }
-    host.publish({ status: 'ready', value: section, revision: 1, writable: true })
+  it('holds its own changes while writes are pending, then converges on the synced section', async () => {
+    const { theme, host, synced } = make()
+    synced.set(SECTION)
     const write = Promise.withResolvers<boolean>()
     host.set.mockReturnValue(write.promise)
     theme.setFontSize('code', 13)
     // A Host echo of an earlier write must not revert the pending local change.
-    host.publish({ value: { ...section, terminalFontSize: 15 }, revision: 2 })
+    synced.set({ ...SECTION, terminalFontSize: 15 })
     expect(theme.getTheme().fontSizes).toEqual({ text: 14, code: 13, terminal: 13 })
-    host.publish({ value: { ...section, codeFontSize: 13, terminalFontSize: 15 }, revision: 3 })
+    synced.set({ ...SECTION, codeFontSize: 13, terminalFontSize: 15 })
     write.resolve(true)
     await vi.waitFor(() => { expect(theme.getTheme().fontSizes).toEqual({ text: 14, code: 13, terminal: 15 }) })
   })
 
   it('adopts a section already standing at construction', () => {
-    const host = stubConfigForm<ThemeSettings>()
-    host.publish({ status: 'ready', value: { preference: 'dark', fontSize: 14, codeFontSize: 11, terminalFontSize: 13, textFontFamily: '', codeFontFamily: '', terminalFontFamily: '' }, revision: 1, writable: true })
-    const { theme } = make(host)
+    const { theme } = make({ ...SECTION, preference: 'dark' })
     expect(theme.getTheme().preference).toBe('dark')
   })
 
@@ -336,11 +339,88 @@ describe('ThemeRuntime', () => {
     }
   })
 
-  it('context dispose releases the scope subscription', async () => {
-    const { ctx, host } = make()
-    expect(host.listenerCount()).toBe(1)
+  it('fills absent synced fields with the Host schema defaults once any value arrives', () => {
+    const { theme, events, host, synced } = make()
+    expect(theme.getTheme()).toMatchObject({
+      preference: 'system',
+      fontSizes: { text: 14, code: 11, terminal: 13 },
+      fontFamilies: { text: '', code: '', terminal: '' },
+    })
+    synced.set({ fontSize: 18 })
+    expect(theme.getTheme().preference).toBe('system')
+    expect(theme.getTheme().fontSizes).toEqual({ text: 18, code: 11, terminal: 13 })
+    expect(theme.getTheme().fontFamilies).toEqual({ text: '', code: '', terminal: '' })
+    expect(events).toHaveLength(1)
+    expect(host.set).not.toHaveBeenCalled()
+    synced.set({ preference: 'dark', codeFontSize: 15 })
+    expect(theme.getTheme().preference).toBe('dark')
+    expect(theme.getTheme().fontSizes).toEqual({ text: 14, code: 15, terminal: 13 })
+    expect(events).toHaveLength(2)
+    // Clearing every synced field keeps the last adopted state.
+    synced.set({})
+    expect(theme.getTheme().fontSizes.text).toBe(14)
+    expect(theme.getTheme().preference).toBe('dark')
+    expect(events).toHaveLength(2)
+  })
+
+  it('follows live Host-synced changes for every field without writing them back', () => {
+    const { theme, events, host, synced } = make(SECTION)
+    synced.set({
+      preference: 'dark', fontSize: 17, codeFontSize: 14, terminalFontSize: 16,
+      textFontFamily: 'Inter', codeFontFamily: 'Iosevka', terminalFontFamily: 'Menlo',
+    })
+    expect(theme.getTheme().preference).toBe('dark')
+    expect(theme.getTheme().active.colorScheme).toBe('dark')
+    expect(theme.getTheme().fontSizes).toEqual({ text: 17, code: 14, terminal: 16 })
+    expect(theme.getTheme().fontFamilies).toEqual({ text: '"Inter"', code: '"Iosevka"', terminal: '"Menlo"' })
+    expect(events).toHaveLength(1)
+    expect(host.set).not.toHaveBeenCalled()
+  })
+
+  it('rolls back to the latest synced values when a write is refused', async () => {
+    const { theme, host } = make(SECTION)
+    const write = Promise.withResolvers<boolean>()
+    host.set.mockReturnValue(write.promise)
+    theme.setFontSize('text', 18)
+    expect(theme.getTheme().fontSizes.text).toBe(18)
+    write.resolve(false)
+    await vi.waitFor(() => { expect(theme.getTheme().fontSizes.text).toBe(14) })
+  })
+
+  it('keeps an accepted optimistic write until its synced value arrives', async () => {
+    const { theme, host, events, synced } = make(SECTION)
+    const write = Promise.withResolvers<boolean>()
+    host.set.mockReturnValue(write.promise)
+    theme.setFontSize('text', 18)
+    write.resolve(true)
+    await new Promise<void>((resolve) => { setTimeout(resolve, 0) })
+    expect(theme.getTheme().fontSizes.text).toBe(18)
+    synced.set({ ...SECTION, fontSize: 18 })
+    expect(theme.getTheme().fontSizes.text).toBe(18)
+    expect(events).toHaveLength(1)
+  })
+
+  it('keeps boot values and writes through the writer when no synced Config is delivered', async () => {
+    document.body.style.setProperty('--dsh-content-font-size', '20px')
+    try {
+      const ctx = new Context()
+      const host = stubConfigForm<ThemeSettings>()
+      const theme = new ThemeRuntime(ctx, host.scope)
+      expect(theme.getTheme().fontSizes.text).toBe(20)
+      theme.setFontSize('text', 18)
+      expect(theme.getTheme().fontSizes.text).toBe(18)
+      expect(host.set).toHaveBeenCalledWith('fontSize', 18)
+      await ctx.fiber.dispose()
+    } finally {
+      document.body.style.removeProperty('--dsh-content-font-size')
+    }
+  })
+
+  it('context dispose releases every synced field subscription', async () => {
+    const { ctx, synced } = make()
+    expect(synced.listenerCount()).toBe(7)
     await ctx.fiber.dispose()
-    expect(host.listenerCount()).toBe(0)
+    expect(synced.listenerCount()).toBe(0)
   })
 
   describe('prefers-color-scheme resolution (stubbed matchMedia)', () => {

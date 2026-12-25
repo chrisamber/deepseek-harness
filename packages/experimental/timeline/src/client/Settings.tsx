@@ -11,7 +11,7 @@ import {
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ObservableSnapshot, PropsStore } from '@deepseek-ai/dsh-client-store'
 import type { ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
-import type { Config } from '../config.ts'
+import type { TimelineConfigValues } from '../types.ts'
 import defaults from '../defaults.ts'
 import type { createSettingsStore } from './store.ts'
 import { formatPeriod, reportPeriods, validReportPeriods } from '../periods.ts'
@@ -26,7 +26,7 @@ import {
 } from '../policy.ts'
 
 export type EditableSettings = Pick<
-  Config,
+  TimelineConfigValues,
   | 'language'
   | 'progressDecimals'
   | 'segmentedProgress'
@@ -39,7 +39,10 @@ export type EditableSettings = Pick<
   | 'levelPrompts'
 > & { periods: number[] }
 export interface SettingsInjected {
-  hooks: { locale: ObservableSnapshot<{ active: string }>; settings: ObservableSnapshot<ConfigFormSnapshot<Config>> }
+  hooks: {
+    locale: ObservableSnapshot<{ active: string }>
+    settings: ObservableSnapshot<ConfigFormSnapshot<TimelineConfigValues>>
+  }
   save: (value: EditableSettings, revision: number | undefined) => Promise<boolean>
 }
 type SettingsProps = PropsRuntime<'plugins.bundle.config'> &
@@ -48,7 +51,7 @@ type SettingsProps = PropsRuntime<'plugins.bundle.config'> &
   InjectFace<SettingsInjected>
 
 /** Materialize previous per-rollup overrides before saving level-specific instructions. */
-export function editableSettings(value: Config): EditableSettings {
+export function editableSettings(value: TimelineConfigValues): EditableSettings {
   const periods = reportPeriods(value)
   return {
     language: value.language,

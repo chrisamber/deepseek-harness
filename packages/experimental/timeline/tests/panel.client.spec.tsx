@@ -14,7 +14,6 @@ import { createViewStore } from '../src/client/store.ts'
 import { annotationSchema, taskId, treeSchema, reportSchema } from '../src/records.ts'
 import type { TimelineView } from '../src/records.ts'
 import { patchTasks, recordTaskHistory } from '../src/tasks.ts'
-import { Config, liveConfig } from '../src/config.ts'
 import type { ProgressPrecision } from '../src/policy.ts'
 import type { AnnotationRequest } from '../src/client/actions.ts'
 import type { TreeTransferActions } from '../src/client/TreeTransfer.tsx'
@@ -194,16 +193,16 @@ function Fixture({
     useStore: (selector: (value: ViewState) => unknown) => selector(state),
     useClock: (selector: (value: number) => unknown) => selector(time),
     useLocale: (selector: (value: { active: string }) => unknown) => selector({ active: 'en' }),
-    useSettings: (selector: (value: unknown) => unknown) =>
-      selector({
-        value: configured ? liveConfig(Config({
-          intervalMs: 60000,
-          rollupFactors: factors,
-          progressDecimals: decimals,
-          segmentedProgress: segmented,
-          reportsEnabled,
-        })) : undefined,
-      }),
+    useProgressDecimals: (selector: (value: ProgressPrecision | undefined) => unknown) =>
+      selector(configured ? decimals : undefined),
+    useSegmentedProgress: (selector: (value: boolean | undefined) => unknown) =>
+      selector(configured ? segmented : undefined),
+    useReportsEnabled: (selector: (value: boolean | undefined) => unknown) =>
+      selector(configured ? reportsEnabled : undefined),
+    useIntervalMs: (selector: (value: number | undefined) => unknown) =>
+      selector(configured ? 60000 : undefined),
+    useRollupFactors: (selector: (value: readonly number[] | undefined) => unknown) =>
+      selector(configured ? factors : undefined),
     useSession: (selector: (value: unknown) => unknown) => selector({ running }),
     t: (key: TimelineKey, values?: Record<string, string | number>) =>
       en[key].replace(/\{(\w+)\}/gu, (token, field: string) => String(values?.[field] ?? token)),
@@ -321,6 +320,7 @@ describe('the Task Tree and Timeline tabs', () => {
   })
   it('keeps navigation available after a selected task or report disappears', () => {
     const { rerender } = render(<Fixture configured={false} />)
+    expect(screen.getAllByRole('progressbar').every(bar => bar.getAttribute('data-segmented') === 'true')).toBe(true)
     expect(screen.getByText('20.00%')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: /Review\s*Active/ }))
     expect(screen.getByRole('heading', { name: 'Review' })).toBeTruthy()
@@ -1144,6 +1144,13 @@ describe('the Task Tree and Timeline tabs', () => {
     await waitFor(() => { expect(screen.getByRole('alert').textContent).toBe(en.taskRequestFailed) })
     expect(screen.getByText('Active')).toBeTruthy()
     expect(screen.getByRole<HTMLButtonElement>('button', { name: en.pauseTask }).disabled).toBe(false)
+  })
+  it('keeps reports enabled and uses the default cadence until synced values arrive', () => {
+    render(<Fixture configured={false} initial={{ tab: 'timeline' }} />)
+    expect(screen.queryByText(en.reportsDisabled)).toBeNull()
+    expect(screen.getByRole('button', { name: '15m column' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '1h column' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '4h column' })).toBeTruthy()
   })
   it('shows accepted interval settings while the Session projection remains idle', () => {
     const { rerender } = render(<Fixture />)

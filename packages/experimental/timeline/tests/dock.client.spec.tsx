@@ -88,8 +88,8 @@ function props(
     useSession: (selector: (value: unknown) => unknown) =>
       selector({ blank: draft, running: false, awaitingFirstTurn: false, pendingSubmissions: [] }),
     useStore: (selector: (value: ViewState) => unknown) => selector(state),
-    useSettings: (selector: (value: unknown) => unknown) =>
-      selector({ value: { progressDecimals: decimals, segmentedProgress: segmented } }),
+    useProgressDecimals: (selector: (value: ProgressPrecision | undefined) => unknown) => selector(decimals),
+    useSegmentedProgress: (selector: (value: boolean | undefined) => unknown) => selector(segmented),
     actions: { update },
     toggleSidebar,
     removeTree,
@@ -97,13 +97,29 @@ function props(
   } as ComponentProps<typeof TaskDock>
 }
 describe('the composer task strip', () => {
-  it('uses the default progress display for a new plan while settings load', () => {
+  it('uses the default progress display for a new plan while synced values are absent', () => {
     const loading = props({ ...view, trees: [{ ...tree, tasks: [] }] })
-    render(<TaskDock {...loading} useSettings={select => select({
-      status: 'loading', value: undefined, writable: false, revision: undefined, base: {}, user: {},
-    })} />)
+    render(
+      <TaskDock
+        {...loading}
+        useProgressDecimals={select => select(undefined)}
+        useSegmentedProgress={select => select(undefined)}
+      />,
+    )
     expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('0')
     expect(screen.getByText('0.00%')).toBeTruthy()
+  })
+  it('uses the default precision and segments while synced values are absent', () => {
+    render(
+      <TaskDock
+        {...props(view)}
+        useProgressDecimals={select => select(undefined)}
+        useSegmentedProgress={select => select(undefined)}
+      />,
+    )
+    expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('62.5')
+    expect(screen.getByRole('progressbar').getAttribute('data-segmented')).toBe('true')
+    expect(screen.getByText('62.50%')).toBeTruthy()
   })
   it.each([false, true])('preserves report navigation when removing a draft plan (changed tree: %s)', async (changeTree) => {
     const saved = Promise.withResolvers<{

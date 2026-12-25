@@ -5,7 +5,8 @@ import { stubConfigForm, type StubConfigForm } from '@deepseek-ai/dsh-client-tes
 import type { LocaleSettings, LocaleSnapshot } from '@deepseek-ai/dsh-client-locale/client'
 import { zh, en, ja } from '../src/locales/settings.ts'
 import { FALLBACK_LOCALE, LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
-const make = (host?: StubConfigForm<LocaleSettings>): {
+import { syncedLocalePreference, type SyncedLocalePreference } from './synced-preference.ts'
+const make = (host?: StubConfigForm<LocaleSettings>, synced?: SyncedLocalePreference): {
   ctx: Context
   svc: LocaleRuntime
   events: LocaleSnapshot[]
@@ -13,7 +14,7 @@ const make = (host?: StubConfigForm<LocaleSettings>): {
   const ctx = new Context()
   const events: LocaleSnapshot[] = []
   ctx.on('locale/change', (snapshot) => { events.push(snapshot) })
-  return { ctx, svc: new LocaleRuntime(ctx, host?.scope), events }
+  return { ctx, svc: new LocaleRuntime(ctx, host?.scope, undefined, synced?.preference), events }
 }
 
 /**
@@ -297,8 +298,8 @@ describe('LocaleRuntime', () => {
 
   it('adopts a saved external locale when its definition registers later', () => {
     const host = stubConfigForm<LocaleSettings>()
-    const { svc, events } = make(host)
-    host.publish({ status: 'ready', value: { preference: 'ja' }, revision: 1, writable: true })
+    const synced = syncedLocalePreference('ja')
+    const { svc, events } = make(host, synced)
     expect(svc.getLocale().active).toBe('zh')
 
     svc.addLanguage({ id: 'ja', label: '日本語', fallback: 'en' })
@@ -309,32 +310,63 @@ describe('LocaleRuntime', () => {
 
   it('adopts a Host preference over the browser language without writing it back', () => {
     const host = stubConfigForm<LocaleSettings>()
-    const { svc, events } = make(host)
-    host.publish({ status: 'ready', value: { preference: 'en' }, revision: 1, writable: true })
+    const synced = syncedLocalePreference()
+    const { svc, events } = make(host, synced)
+    expect(svc.getLocale().active).toBe('zh')
+    synced.set('en')
     expect(svc.getLocale().active).toBe('en')
-    expect(events).toHaveLength(1)
+    expect(events.map(snapshot => snapshot.active)).toEqual(['en'])
     expect(host.set).not.toHaveBeenCalled()
-    host.publish({ value: { preference: 'en' }, revision: 2 })
+    // A repeated equal Host value republishes nothing.
+    synced.set('en')
     expect(events).toHaveLength(1)
   })
 
   it('an absent Host preference returns to the browser-derived locale', () => {
     const host = stubConfigForm<LocaleSettings>()
-    const { svc } = make(host)
-    host.publish({ status: 'ready', value: { preference: 'en' }, revision: 1, writable: true })
+    const synced = syncedLocalePreference('en')
+    const { svc, events } = make(host, synced)
     expect(svc.getLocale().active).toBe('en')
-    host.publish({ value: {}, revision: 2 })
+    synced.set(undefined)
     expect(svc.getLocale().active).toBe('zh')
+    expect(events.map(snapshot => snapshot.active)).toEqual(['zh'])
+    expect(host.set).not.toHaveBeenCalled()
   })
 
-  it('adopts a section already standing at construction and releases its subscription on dispose', async () => {
-    const host = stubConfigForm<LocaleSettings>()
-    host.publish({ status: 'ready', value: { preference: 'en' }, revision: 1, writable: true })
-    const { ctx, svc } = make(host)
+  it('records a synced preference matching the provisional locale without republishing', () => {
+    const synced = syncedLocalePreference()
+    const { svc, events } = make(undefined, synced)
+    synced.set('zh')
+    expect(svc.getLocale().active).toBe('zh')
+    expect(events).toHaveLength(0)
+    synced.set('en')
     expect(svc.getLocale().active).toBe('en')
-    expect(host.listenerCount()).toBe(1)
+    expect(events.map(snapshot => snapshot.active)).toEqual(['en'])
+  })
+
+  it('writes an explicit selection through the forms writer while following synced updates', () => {
+    const host = stubConfigForm<LocaleSettings>()
+    const synced = syncedLocalePreference()
+    const { svc, events } = make(host, synced)
+    svc.setLocale('en')
+    expect(host.set).toHaveBeenCalledExactlyOnceWith('preference', 'en')
+    expect(events.map(snapshot => snapshot.active)).toEqual(['en'])
+    // The Host echoes the accepted write through the synced reference; the active locale does not republish.
+    synced.set('en')
+    expect(events).toHaveLength(1)
+    // A later Host change replaces the active locale live.
+    synced.set('zh')
+    expect(svc.getLocale().active).toBe('zh')
+    expect(events.map(snapshot => snapshot.active)).toEqual(['en', 'zh'])
+  })
+
+  it('adopts a synced preference standing at construction and releases its subscription on dispose', async () => {
+    const synced = syncedLocalePreference('en')
+    const { ctx, svc } = make(undefined, synced)
+    expect(svc.getLocale().active).toBe('en')
+    expect(synced.listenerCount()).toBe(1)
     await ctx.fiber.dispose()
-    expect(host.listenerCount()).toBe(0)
+    expect(synced.listenerCount()).toBe(0)
   })
 
   it('opens provisionally in the browser language, matching regional variants on their primary subtag', () => {

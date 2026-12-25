@@ -8,6 +8,23 @@ import { CONTACT_CONFIG_GLOBAL } from '../src/contact-config.ts'
 /** The Peer an index render speaks for; this listener reads no field of it. */
 const PAGE_PEER = { principal: { kind: 'owner' } } as Parameters<WebServer['renderIndex']>[1]
 
+it('declares onboarding progress as live volatile fields with Host defaults', () => {
+  const config = Config({})
+  expect(config.contactSource).toBe('')
+  expect(config.version.get()).toBe(1)
+  expect(config.step.get()).toBe('welcome')
+  expect(config.purpose.get()).toBeUndefined()
+  expect(config.process.get()).toBeUndefined()
+  expect(config.completion.get()).toBeUndefined()
+  expect(config.usage.get()).toBe('compact')
+  expect(config.developerTools.get()).toBe(false)
+  const custom = Config({ step: 'credit', purpose: 'office', developerTools: true })
+  expect(custom.step.get()).toBe('credit')
+  expect(custom.purpose.get()).toBe('office')
+  expect(custom.developerTools.get()).toBe(true)
+  expect(() => Config({ step: 'other' } as never)).toThrow()
+})
+
 it('injects configured contact options and removes the listener on disposal', async () => {
   const ctx = new Context()
   onTestFinished(() => ctx.fiber.dispose())

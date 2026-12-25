@@ -8,8 +8,10 @@ import { SettingsDescribeMirror } from '@deepseek-ai/dsh-client-ui-settings/src/
 import { ConfigFormController } from '@deepseek-ai/dsh-client-ui-settings/src/client/config-form.ts'
 import type { SettingsPathOpView } from '@deepseek-ai/dsh-api-remotes/client'
 import type { AccountSnapshot } from '../src/client/AccountSection.tsx'
+import { ChatConfigSource, type OnboardingChatPreferences } from '../src/client/chat-preferences.ts'
 import { DesktopOnboardingController } from '../src/client/onboarding-state.ts'
 import { DESKTOP_ONBOARDING_NAMESPACE, OnboardingSettingsSchema, type OnboardingProgress, type OnboardingSettings } from '../src/onboarding-settings.ts'
+import { syncedAccountConfig, syncedChatPreferences } from './synced-account-config.client.ts'
 
 const cleanup: (() => void | Promise<void>)[] = []
 afterEach(async () => { for (const dispose of cleanup.splice(0).reverse()) await dispose() })
@@ -29,17 +31,40 @@ async function harness(options: {
   writable?: boolean
   failRead?: () => boolean
   waitSettings?: Promise<void>
+  chat?: Partial<OnboardingChatPreferences> | null
+  omitChatNamespace?: boolean
+  manualSync?: boolean
+  initialSynced?: Partial<OnboardingProgress>
 } = {}) {
   const data: Record<string, unknown> = {
     [DESKTOP_ONBOARDING_NAMESPACE]: OnboardingSettingsSchema({ purpose: null, process: null, completion: null, ...options.progress }),
-    'ui-chat': { transcriptView: 'compact', performanceUsage: 'detailed' },
+    'ui-chat': options.chat == null ? { transcriptView: 'compact', performanceUsage: 'detailed' } : { transcriptView: 'compact', performanceUsage: 'detailed', ...options.chat },
     'ui-settings': { enabled: false },
   }
+  const accountSynced = syncedAccountConfig(
+    options.initialSynced ?? data[DESKTOP_ONBOARDING_NAMESPACE] as Partial<OnboardingProgress>,
+  )
+  let chatActive = options.chat !== null
+  let chatValues = syncedChatPreferences(data['ui-chat'] as Partial<OnboardingChatPreferences>)
+  let chatLifecycle: (() => void) | undefined
+  const chatConfig = new ChatConfigSource(
+    () => chatActive ? chatValues.config : undefined,
+    (listener) => {
+      chatLifecycle = listener
+      return () => { if (chatLifecycle === listener) chatLifecycle = undefined }
+    },
+  )
   let revision = 0
   let refusal: string | undefined
   let waitWrite: Promise<void> | undefined
   let waitNamespace: string | undefined
   const namespace = (ns: string) => ({ ns, schema: {}, value: data[ns], applies: 'live' as const, secrets: [], revision })
+  const pushAccount = () => {
+    accountSynced.set(data[DESKTOP_ONBOARDING_NAMESPACE] as Partial<OnboardingProgress>)
+  }
+  const pushChat = () => {
+    chatValues.set(data['ui-chat'] as Partial<OnboardingChatPreferences>)
+  }
   const mutate = vi.fn(async (ns: string, ops: SettingsPathOpView[]) => {
     if (waitNamespace === undefined || waitNamespace === ns) await waitWrite
     if (ns === refusal) return { ok: false, error: { code: 'settings/conflict', message: 'changed elsewhere' } }
@@ -49,13 +74,19 @@ async function harness(options: {
     }
     data[ns] = options.omitNulls ? Object.fromEntries(Object.entries(next).filter(([, value]) => value !== null)) : next
     revision++
+    if (!options.manualSync) {
+      if (ns === DESKTOP_ONBOARDING_NAMESPACE) pushAccount()
+      else if (ns === 'ui-chat') pushChat()
+    }
     return { ok: true, value: namespace(ns) }
   })
   const ctx = { remote: { settings: {
     describe: async () => {
       await options.waitSettings
       if (options.failRead?.()) throw new Error('temporary describe failure')
-      return { ok: true, value: { namespaces: Object.keys(data).map(namespace), writable: options.writable ?? true, hasDocument: true } }
+      return { ok: true, value: { namespaces: Object.keys(data)
+        .filter(ns => !(options.omitChatNamespace === true && ns === 'ui-chat'))
+        .map(namespace), writable: options.writable ?? true, hasDocument: true } }
     },
     mutate,
   } } } as never
@@ -76,14 +107,40 @@ async function harness(options: {
   cleanup.push(() => developerScope.dispose())
   const account = createSnapshotStore(accountState(options.status))
   const readKeys = vi.fn(options.keys ?? (async () => false))
-  const controller = new DesktopOnboardingController(progress, chat, setDeveloperTools, account, readKeys, mirror)
-  cleanup.push(() => progress.dispose(), () => chat.dispose(), () => { controller.dispose() })
+  const controller = new DesktopOnboardingController(
+    accountSynced.config, progress, chat, chatConfig, setDeveloperTools, account, readKeys, mirror,
+  )
+  cleanup.push(
+    () => progress.dispose(),
+    () => chat.dispose(),
+    () => { controller.dispose() },
+    () => { chatConfig.dispose() },
+  )
   const loaded = mirror.load()
   if (options.waitSettings === undefined) await loaded
   return {
-    controller, setDeveloperTools, account, readKeys, data, mutate, progress, chat, loaded, mirror,
+    controller, accountSynced, chatConfig,
+    get chatValues() { return chatValues },
+    setDeveloperTools, account, readKeys, data, mutate, progress, chat, loaded, mirror,
     refuse(ns?: string) { refusal = ns },
     wait(promise?: Promise<void>, ns?: string) { waitWrite = promise; waitNamespace = ns },
+    syncAccount: pushAccount,
+    syncChat: pushChat,
+    activateChat() {
+      chatValues = syncedChatPreferences(data['ui-chat'] as Partial<OnboardingChatPreferences>)
+      chatActive = true
+      chatLifecycle?.()
+    },
+    deactivateChat() {
+      chatActive = false
+      chatLifecycle?.()
+    },
+    replaceChat() {
+      chatValues = syncedChatPreferences(data['ui-chat'] as Partial<OnboardingChatPreferences>)
+      chatActive = true
+      chatLifecycle?.()
+      return chatValues
+    },
   }
 }
 
@@ -127,7 +184,9 @@ describe('desktop onboarding lifecycle', () => {
     expect(h.controller.state.getSnapshot()).toMatchObject({ progress: { step: 'credit' }, creditFunded: true })
     expect(h.data[DESKTOP_ONBOARDING_NAMESPACE]).not.toHaveProperty('creditFunded')
     h.controller.dispose()
-    const reopened = new DesktopOnboardingController(h.progress, h.chat, h.setDeveloperTools, h.account, h.readKeys, h.mirror)
+    const reopened = new DesktopOnboardingController(
+      h.accountSynced.config, h.progress, h.chat, h.chatConfig, h.setDeveloperTools, h.account, h.readKeys, h.mirror,
+    )
     cleanup.push(() => { reopened.dispose() })
     expect(reopened.state.getSnapshot()).toMatchObject({ progress: { step: 'credit' }, creditFunded: false })
   })
@@ -254,7 +313,9 @@ describe('desktop onboarding lifecycle', () => {
     expect(await h.controller.complete('skipped')).toBe(false)
     expect(await h.controller.update({ step: 'credit' })).toBe(true)
     h.controller.dispose()
-    const resumed = new DesktopOnboardingController(h.progress, h.chat, h.setDeveloperTools, h.account, h.readKeys, h.mirror)
+    const resumed = new DesktopOnboardingController(
+      h.accountSynced.config, h.progress, h.chat, h.chatConfig, h.setDeveloperTools, h.account, h.readKeys, h.mirror,
+    )
     cleanup.push(() => { resumed.dispose() })
     expect(resumed.state.getSnapshot()).toMatchObject({ visible: true, progress: { step: 'credit' } })
     h.account.set(accountState('signed-out'))
@@ -440,6 +501,87 @@ describe('desktop onboarding lifecycle', () => {
     keys.resolve(true)
     await keys.promise
     expect(h.mutate).not.toHaveBeenCalled()
+  })
+
+  it('reads synced onboarding progress live and uses Host defaults for absent fields', async () => {
+    const h = await harness({ status: 'credential-stored', initialSynced: {} })
+    expect(h.controller.state.getSnapshot()).toMatchObject({
+      status: 'ready',
+      progress: { version: 1, step: 'welcome', purpose: null, process: null, completion: null, usage: 'compact', developerTools: false },
+    })
+    h.accountSynced.set({
+      version: 1, step: 'purpose', purpose: 'development', process: 'standard',
+      completion: 'completed', usage: 'detailed', developerTools: true,
+    })
+    expect(h.controller.state.getSnapshot()).toMatchObject({
+      progress: { step: 'purpose', purpose: 'development', process: 'standard', completion: 'completed', usage: 'detailed', developerTools: true },
+    })
+    h.accountSynced.set({
+      version: 1, step: 'done', purpose: 'office', process: 'compact',
+      completion: 'skipped', usage: 'compact', developerTools: false,
+    })
+    expect(h.controller.state.getSnapshot()).toMatchObject({ visible: false, progress: { step: 'done', completion: 'skipped' } })
+  })
+
+  it('keeps the latest accepted write until synced progress arrives and then adopts Host changes', async () => {
+    const h = await harness({ status: 'credential-stored', manualSync: true })
+    expect(await h.controller.update({ step: 'credit' })).toBe(true)
+    expect(h.data[DESKTOP_ONBOARDING_NAMESPACE]).toMatchObject({ step: 'credit' })
+    expect(h.controller.state.getSnapshot().progress.step).toBe('credit')
+    h.syncAccount()
+    expect(h.controller.state.getSnapshot().progress.step).toBe('credit')
+    expect(h.data[DESKTOP_ONBOARDING_NAMESPACE]).toMatchObject({ step: 'credit' })
+    h.accountSynced.set({
+      version: 1, step: 'purpose', purpose: 'office', process: null,
+      completion: null, usage: 'compact', developerTools: false,
+    })
+    expect(h.controller.state.getSnapshot().progress).toMatchObject({ step: 'purpose', purpose: 'office' })
+  })
+
+  it('waits for Chat synced preferences, follows activation replacement, and applies API-key defaults once available', async () => {
+    const h = await harness({ status: 'signed-out', keys: async () => true, chat: null })
+    expect(h.readKeys).not.toHaveBeenCalled()
+    expect(h.controller.state.getSnapshot().progress.step).toBe('welcome')
+    h.activateChat()
+    await vi.waitFor(() => { expect(h.controller.state.getSnapshot().progress.step).toBe('done') })
+    expect(h.readKeys).toHaveBeenCalledOnce()
+    expect(h.data['ui-chat']).toMatchObject({ transcriptView: 'standard', performanceUsage: 'detailed' })
+    const previous = h.chatValues
+    expect(previous.listenerCount()).toBe(2)
+    const replacement = h.replaceChat()
+    expect(previous.listenerCount()).toBe(0)
+    expect(replacement.listenerCount()).toBe(2)
+    previous.set({ transcriptView: 'verbose', performanceUsage: 'compact' })
+    expect(h.controller.state.getSnapshot().progress.step).toBe('done')
+    replacement.set({ transcriptView: 'compact', performanceUsage: 'compact' })
+    expect(h.controller.state.getSnapshot().progress.step).toBe('done')
+    h.deactivateChat()
+    expect(h.chatConfig.current()).toBeUndefined()
+  })
+
+  it('refuses preference completion until Chat synced preferences are active and retries after Chat activates', async () => {
+    const h = await harness({
+      status: 'credential-stored', progress: { step: 'process', purpose: 'development', process: 'compact' }, chat: null,
+    })
+    expect(await h.controller.complete('completed')).toBe(false)
+    expect(h.controller.state.getSnapshot()).toMatchObject({ status: 'error', error: 'settings', progress: { step: 'process' } })
+    expect(h.mutate).not.toHaveBeenCalled()
+    h.activateChat()
+    expect(await h.controller.retry()).toBe(true)
+    expect(h.data['ui-chat']).toMatchObject({ transcriptView: 'compact', performanceUsage: 'detailed' })
+    expect(h.controller.state.getSnapshot().progress).toMatchObject({ step: 'done', completion: 'completed' })
+  })
+
+  it('blocks API-key onboarding when the Chat settings namespace is unavailable', async () => {
+    const h = await harness({ status: 'signed-out', keys: async () => true, omitChatNamespace: true })
+    expect(h.chat.getSnapshot().status).toBe('unavailable')
+    expect(h.readKeys).not.toHaveBeenCalled()
+    expect(h.mutate).not.toHaveBeenCalled()
+    const signedIn = await harness({
+      status: 'credential-stored', progress: { step: 'process', purpose: 'development', process: 'compact' }, omitChatNamespace: true,
+    })
+    expect(await signedIn.controller.complete('completed')).toBe(false)
+    expect(signedIn.mutate).not.toHaveBeenCalled()
   })
 })
 

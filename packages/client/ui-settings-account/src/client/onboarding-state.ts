@@ -1,15 +1,22 @@
 /** Resumable desktop onboarding and preference application over Host settings. */
-import type { TranscriptViewMode } from '@deepseek-ai/dsh-client-ui-chat/client'
+import type { SyncedConfig } from '@deepseek-ai/dsh-client-config/types'
 import { createSnapshotStore, shallowEqual } from '@deepseek-ai/dsh-client-store'
 import { hasOnboardingCredit } from './onboarding-balance.ts'
 import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SettingsDescribeFace, ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { OnboardingProgress, OnboardingSettings } from '../onboarding-settings.ts'
+import type { AccountConfig } from '../types.ts'
 import type { AccountSnapshot } from './AccountSection.tsx'
+import type { ChatPreferencesSource, OnboardingChatPreferences } from './chat-preferences.ts'
 import type { DesktopOnboardingState, OnboardingChange } from './onboarding-contract.ts'
 
+/** Host schema defaults for absent required progress fields; unset optional choices read as null. */
+const ABSENT_ONBOARDING_PROGRESS: Readonly<OnboardingProgress> = Object.freeze({
+  version: 1, step: 'welcome', purpose: null, process: null, completion: null, usage: 'compact', developerTools: false,
+})
+
 function freshProgress(): OnboardingProgress {
-  return { version: 1, step: 'welcome', purpose: null, process: null, completion: null, usage: 'compact', developerTools: false }
+  return { ...ABSENT_ONBOARDING_PROGRESS }
 }
 
 /** Host-backed progress; completing writes active preferences before the durable done marker. */
@@ -30,28 +37,43 @@ export class DesktopOnboardingController {
   private error: 'settings' | null = null
   private failedWrite: { next: OnboardingProgress; applyPreferences: boolean } | undefined
   private creditFunded: boolean | undefined
+  /** Progress accepted by the latest own write until a Host-synced progress update arrives. */
+  private acceptedProgress: OnboardingProgress | undefined
 
   /**
-   * @param progress - installation-scoped durable progress.
-   * @param chat - existing Chat settings owner.
+   * @param config - Host-synced onboarding progress, followed live; absent fields use the Host schema defaults.
+   * @param progress - durable progress write form and settings presentation state.
+   * @param chat - existing Chat settings write form and presentation state.
+   * @param chatConfig - live read of Chat's synced preferences and activation availability.
    * @param setDeveloperTools - persist enablement through the shared developer-tools preference.
    * @param account - safe account state, initially unresolved.
    * @param settings - shared settings reader exposing initial failures and retry.
    * @param readApiKeyPresence - reads configured model-credential metadata without secrets.
    */
   constructor(
+    private readonly config: SyncedConfig<AccountConfig>,
     private readonly progress: ConfigForm<OnboardingSettings>,
-    private readonly chat: ConfigForm<{ transcriptView?: TranscriptViewMode | null; performanceUsage: 'compact' | 'detailed' }>,
+    private readonly chat: ConfigForm<OnboardingChatPreferences>,
+    private readonly chatConfig: ChatPreferencesSource,
     private readonly setDeveloperTools: (enabled: boolean) => Promise<void>,
     private readonly account: HostObservable<AccountSnapshot>,
     private readonly readApiKeyPresence: () => Promise<boolean>,
     private readonly settings: SettingsDescribeFace,
   ) {
+    const syncedFields = [
+      config.version, config.step, config.purpose, config.process,
+      config.completion, config.usage, config.developerTools,
+    ]
     this.disposers = [
       settings.subscribe(() => { this.derive() }),
       progress.subscribe(() => { this.derive() }),
       chat.subscribe(() => { this.derive() }),
+      chatConfig.subscribe(() => { this.derive() }),
       account.subscribe(() => { this.derive() }),
+      ...syncedFields.map(field => field.subscribe(() => {
+        this.acceptedProgress = undefined
+        this.derive()
+      })),
     ]
     this.derive()
   }
@@ -149,10 +171,23 @@ export class DesktopOnboardingController {
   }
 
   private readProgress(): OnboardingProgress | undefined {
-    const value = this.progress.getSnapshot().value
-    return value === undefined ? undefined : {
-      ...value, purpose: value.purpose ?? null, process: value.process ?? null, completion: value.completion ?? null,
+    if (this.acceptedProgress !== undefined) return this.acceptedProgress
+    if (this.progress.getSnapshot().status !== 'ready') return undefined
+    const synced = this.config
+    return {
+      version: synced.version.get() ?? ABSENT_ONBOARDING_PROGRESS.version,
+      step: synced.step.get() ?? ABSENT_ONBOARDING_PROGRESS.step,
+      purpose: synced.purpose.get() ?? null,
+      process: synced.process.get() ?? null,
+      completion: synced.completion.get() ?? null,
+      usage: synced.usage.get() ?? ABSENT_ONBOARDING_PROGRESS.usage,
+      developerTools: synced.developerTools.get() ?? ABSENT_ONBOARDING_PROGRESS.developerTools,
     }
+  }
+
+  /** Whether Chat's settings form and live synced Config are ready for preference writes. */
+  private chatReady(): boolean {
+    return this.chat.getSnapshot().status === 'ready' && this.chatConfig.current() !== undefined
   }
 
   private async save(next: OnboardingProgress, applyPreferences: boolean): Promise<boolean> {
@@ -162,13 +197,12 @@ export class DesktopOnboardingController {
     this.derive()
     try {
       if (applyPreferences) {
-        const mode = next.process
+        if (!this.chatReady()) throw new Error('Chat preferences were not saved')
         const accepted = await this.chat.mutate([
-          { op: 'set', path: ['transcriptView'], value: mode },
+          { op: 'set', path: ['transcriptView'], value: next.process },
           { op: 'set', path: ['performanceUsage'], value: next.usage },
         ])
-        const saved = this.chat.getSnapshot().value
-        if (!accepted || saved?.transcriptView !== mode || saved.performanceUsage !== next.usage) throw new Error('Chat preferences were not saved')
+        if (!accepted) throw new Error('Chat preferences were not saved')
         if (this.disposed || this.account.getSnapshot().view?.status !== accountStatus) return false
         await this.setDeveloperTools(next.developerTools)
       }
@@ -177,11 +211,8 @@ export class DesktopOnboardingController {
       const accepted = await this.progress.mutate(
         fields.map(field => ({ op: 'set' as const, path: [field], value: next[field] })),
       )
-      const saved = this.readProgress()
-      if (!accepted || saved === undefined
-        || Object.entries(next).some(([field, value]) => saved[field as keyof OnboardingProgress] !== value)) {
-        throw new Error('onboarding progress was not saved')
-      }
+      if (!accepted) throw new Error('onboarding progress was not saved')
+      this.acceptedProgress = next
       this.failedWrite = undefined
       return true
     } catch {
@@ -224,8 +255,8 @@ export class DesktopOnboardingController {
       error: unavailable || readFailed ? 'settings' : this.error,
     }
     if (!shallowEqual(previous, next)) this.state.set(next)
-    if (done || this.saving || this.completing || this.draft !== undefined || unavailable || host.status !== 'ready' || this.chat.getSnapshot().status !== 'ready'
-      || account?.status !== 'signed-out') return
+    if (done || this.saving || this.completing || this.draft !== undefined || unavailable || host.status !== 'ready'
+      || !this.chatReady() || account?.status !== 'signed-out') return
     if (this.hasApiKey === true && this.error === null) {
       void this.save({ ...progress, step: 'done', process: 'standard', usage: 'detailed', developerTools: true, completion: 'api-key' }, true)
     } else if (this.hasApiKey === undefined && !this.checkingKeys) {

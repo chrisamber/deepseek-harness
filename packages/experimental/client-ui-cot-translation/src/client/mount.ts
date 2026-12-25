@@ -1,5 +1,6 @@
 /** Optional Remote contribution and reasoning-slot registration lifecycle. */
 import type { Context } from '@deepseek-ai/cordis'
+import type { SyncedConfig } from '@deepseek-ai/dsh-client-config/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
@@ -10,7 +11,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
 import type {} from '@deepseek-ai/dsh-experimental-client-ui-cot-translation/remote'
 import type { RemoteResult, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import type { CotTranslationPreferences, CotTranslationSnapshot } from '../preferences.ts'
+import type { CotTranslationConfig, CotTranslationPreferences, CotTranslationSnapshot } from '../types.ts'
 import { TranslationBody, type TranslationBodyInjected } from './TranslationBody.tsx'
 import { TranslationSettings } from './TranslationSettings.tsx'
 import { TranslationPreferencesForm } from './preferences-form.ts'
@@ -19,7 +20,9 @@ import { en, ja, es, fr, de, ru, pt, NS, zh } from './locales.ts'
 /** Services required to mount the optional Remote and UI contributions. */
 export const inject = ['remote', 'slots', 'locale', 'configForms']
 
-async function registerUi(ctx: Context, lifetime: AbortController): Promise<void> {
+async function registerUi(
+  ctx: Context, lifetime: AbortController, config: SyncedConfig<CotTranslationConfig>,
+): Promise<void> {
   let readTask: Promise<RemoteResult<CotTranslationSnapshot>> | undefined
   let updating: Promise<void> | undefined
   let revision = 0, lastReadRevision = -1, acceptedRevision = -1
@@ -29,6 +32,8 @@ async function registerUi(ctx: Context, lifetime: AbortController): Promise<void
     await Promise.allSettled([readTask, updating])
   }, 'cot-translation: metadata queries')
   const invalidate = (): void => { revision += 1; refresh() }
+  ctx.effect(() => config.provider.subscribe(invalidate), 'cot-translation: synced provider')
+  ctx.effect(() => config.targetLanguage.subscribe(invalidate), 'cot-translation: synced target language')
   ctx.effect(() => [
     ctx.remote.$on('settings/document-updated', invalidate),
     ctx.remote.$on('llm/adapters-updated', invalidate),
@@ -79,7 +84,6 @@ async function registerUi(ctx: Context, lifetime: AbortController): Promise<void
     })
   }
   const scope = ctx.configForms.get<CotTranslationPreferences>('cot-translation')
-  ctx.effect(() => scope.subscribe(invalidate))
   ctx.effect(() => ctx.locale.register(NS, { en, zh, ja, es, fr, de, ru, pt }))
   const form = new TranslationPreferencesForm(scope)
   ctx.effect(() => () => { form.dispose() })
@@ -115,15 +119,18 @@ async function registerUi(ctx: Context, lifetime: AbortController): Promise<void
  * Mount Session-bound translation and withdraw UI before its generated Remote.
  * @param ctx - Client plugin lifetime.
  * @param contribution - generated controller Remote definitions.
+ * @param config - Host-synced live preferences; changes invalidate the authoritative Remote metadata read.
  * @returns disposer that removes both contributions.
  */
-export async function mountTranslation(ctx: Context, contribution: TypertRemoteContribution): Promise<() => Promise<void>> {
+export async function mountTranslation(
+  ctx: Context, contribution: TypertRemoteContribution, config: SyncedConfig<CotTranslationConfig>,
+): Promise<() => Promise<void>> {
   const lifetime = new AbortController()
   // Effect cleanup waits for pending setup; uid clearance cancels its query first.
   ctx.on('internal/plugin', (fiber) => { if (fiber === ctx.fiber && fiber.uid === null) lifetime.abort() })
   ctx.effect(() => () => { lifetime.abort() }, 'cot-translation: query cancellation')
   const unmountRemote = await ctx.remote.$mount(contribution)
-  const ui = ctx.inject(['remote.cotTranslation', ...inject.slice(1)], child => registerUi(child, lifetime))
+  const ui = ctx.inject(['remote.cotTranslation', ...inject.slice(1)], child => registerUi(child, lifetime, config))
   try { await ui } catch (error) { await ui.dispose(); await unmountRemote(); throw error }
   return async () => { await ui.dispose(); await unmountRemote() }
 }

@@ -1,6 +1,6 @@
 /** Account settings registration and reconnecting Remote subscription. */
 import type {} from '@deepseek-ai/dsh-client-product-analytics/client'
-import type { TranscriptViewMode } from '@deepseek-ai/dsh-client-ui-chat/client'
+import type { SyncedConfig } from '@deepseek-ai/dsh-client-config/types'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
@@ -29,6 +29,8 @@ import { en, ja, es, fr, de, ru, pt, zh, type AccountKey } from './locales.ts'
 import { AccountQuotaNotice, type AccountQuotaNoticeInjected } from './AccountQuotaNotice.tsx'
 import { HeroGreeting, type HeroGreetingInjected } from './HeroGreeting.tsx'
 import { DESKTOP_ONBOARDING_NAMESPACE, type OnboardingSettings } from '../onboarding-settings.ts'
+import type { AccountConfig } from '../types.ts'
+import { CHAT_PACKAGE, ChatConfigSource, type OnboardingChatConfig, type OnboardingChatPreferences } from './chat-preferences.ts'
 import { DesktopOnboardingController } from './onboarding-state.ts'
 import { DesktopOnboardingEntry, type DesktopOnboardingInjected } from './DesktopOnboardingEntry.tsx'
 import { readOnboardingApiKeyPresence } from './onboarding-credentials.ts'
@@ -56,15 +58,19 @@ declare module '@deepseek-ai/cordis' {
 
 /** Services required by account settings; `uiResponsive` owns the desktop introduction's `useMediaQuery` prop. */
 export const inject = [
-  'slots', 'locale', 'remote', 'remote.account', 'remote.models', 'theme', 'configForms', 'remoteAccess', 'uiResponsive',
+  'slots', 'locale', 'remote', 'remote.account', 'remote.models', 'theme', 'config', 'configForms', 'remoteAccess', 'uiResponsive',
 ]
-/** Register account UI in Desktop and plain Web clients. @param ctx - client plugin context. */
-export function apply(ctx: Context): void {
+/**
+ * Register account UI in Desktop and plain Web clients.
+ * @param ctx - client plugin context.
+ * @param syncedConfig - Host-synced account configuration; desktop onboarding follows its progress fields live.
+ */
+export function apply(ctx: Context, syncedConfig: SyncedConfig<AccountConfig>): void {
   const desktop = 'dshDesktop' in globalThis
   ctx.effect(() => ctx.locale.register('settings.account', { en, zh, ja, es, fr, de, ru, pt }), 'account: dictionaries')
   const t = ctx.locale.bind('settings.account')
   const page = globalThis as Partial<Record<typeof CONTACT_CONFIG_GLOBAL, unknown>>
-  const config = ContactConfig(page[CONTACT_CONFIG_GLOBAL] ?? {})
+  const contactConfig = ContactConfig(page[CONTACT_CONFIG_GLOBAL] ?? {})
   let snapshot: AccountSnapshot = {
     view: undefined, details: undefined, avatar: undefined, failed: false, loginVisible: false, desktopOnboardingVisible: desktop,
   }
@@ -208,7 +214,7 @@ export function apply(ctx: Context): void {
         width: window.screen.width, height: window.screen.height, pixelRatio: window.devicePixelRatio,
       }
       const openForm = (deviceInfo: string): void => {
-        window.open(contactUrl(config, { ...context, deviceInfo }), '_blank', 'noopener,noreferrer')
+        window.open(contactUrl(contactConfig, { ...context, deviceInfo }), '_blank', 'noopener,noreferrer')
       }
       const readDeviceInfo = (globalThis as typeof globalThis & {
         dshDesktop?: { deviceInfo?: () => Promise<string> }
@@ -268,9 +274,20 @@ export function apply(ctx: Context): void {
     },
   }
   if (desktop) {
+    const chatConfig = new ChatConfigSource(
+      () => ctx.config.resolveConfigByPackage<OnboardingChatConfig>(CHAT_PACKAGE),
+      (listener) => {
+        const offPlugin = ctx.on('internal/plugin', listener)
+        const offStatus = ctx.on('internal/status', listener)
+        return () => { offPlugin(); offStatus() }
+      },
+    )
+    ctx.effect(() => () => { chatConfig.dispose() }, 'account: chat preference source lifetime')
     const controller = new DesktopOnboardingController(
+      syncedConfig,
       ctx.configForms.get<OnboardingSettings>(DESKTOP_ONBOARDING_NAMESPACE),
-      ctx.configForms.get<{ transcriptView?: TranscriptViewMode | null; performanceUsage: 'compact' | 'detailed' }>('ui-chat'),
+      ctx.configForms.get<OnboardingChatPreferences>('ui-chat'),
+      chatConfig,
       enabled => ctx.configForms.developerTools.setEnabled(enabled),
       operations.hooks.account,
       readOnboardingApiKeyPresence,

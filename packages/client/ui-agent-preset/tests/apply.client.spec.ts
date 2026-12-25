@@ -5,12 +5,13 @@
  * that are already showing, so a default set from one converges the other.
  */
 
-import { Context } from '@deepseek-ai/cordis'
+import { Context, type Volatile } from '@deepseek-ai/cordis'
 import { describe, expect, it, vi } from 'vitest'
 import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+import type { SyncedConfig } from '@deepseek-ai/dsh-client-config/types'
 import { RemoteError, StaticUiResponsive, TestRemote } from '@deepseek-ai/dsh-client-test-runtime'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { apply as settingsApply, inject as settingsInject } from '@deepseek-ai/dsh-client-ui-settings/client'
@@ -37,6 +38,76 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 /** The Developer tools half of `ctx.configForms`, which filters preset choices. */
 function developerTools(enabled = true): { configForms: { developerTools: { enabled: ObservableSnapshot<boolean> } } } {
   return { configForms: { developerTools: { enabled: createSnapshotStore(enabled) } } }
+}
+
+/** The `ui-settings` Host Config fields this spec drives through `ctx.config`. */
+interface UiSettingsTestConfig {
+  /** Whether developer tools are enabled. */
+  enabled: Volatile<boolean>
+}
+
+/** Client Modules' entry state stand-in; `notify` publishes an activation lifecycle change. */
+function modulesLifecycle() {
+  const listeners = new Set<() => void>()
+  return {
+    entries: {
+      state: {
+        getSnapshot: () => ({}),
+        subscribe: (listener: () => void) => {
+          listeners.add(listener)
+          return () => { listeners.delete(listener) }
+        },
+      },
+    },
+    listenerCount: () => listeners.size,
+    notify: () => { for (const listener of [...listeners]) listener() },
+  }
+}
+
+/** A ui-settings activation whose arrival, replacement and removal the spec drives explicitly. */
+function uiSettingsLifecycle(initial?: { enabled?: boolean } | null) {
+  let current = initial === undefined || initial === null ? undefined : liveUiSettingsConfig(initial)
+  const modules = modulesLifecycle()
+  return {
+    get current() { return current },
+    resolve: () => current?.config,
+    modules,
+    activate: (options: { enabled?: boolean } = {}) => {
+      current = liveUiSettingsConfig(options)
+      modules.notify()
+      return current
+    },
+    remove: () => {
+      current = undefined
+      modules.notify()
+    },
+    announce: modules.notify,
+  }
+}
+
+/** Mutable SyncedConfig for the shared `ui-settings` Host Config; `set` stands in for a Host graph frame. */
+function liveUiSettingsConfig(initial: { enabled?: boolean } = {}) {
+  let enabled = initial.enabled
+  const listeners = new Set<() => void>()
+  const config: SyncedConfig<UiSettingsTestConfig> = {
+    enabled: {
+      get: () => enabled,
+      getSnapshot: () => enabled,
+      subscribe: (listener) => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+    },
+  }
+  return {
+    config,
+    set: (next: boolean | undefined) => {
+      if (Object.is(enabled, next)) return
+      enabled = next
+      for (const listener of [...listeners]) listener()
+    },
+    listenerCount: () => listeners.size,
+  }
 }
 
 const ROSTER_ONE = {
@@ -81,8 +152,26 @@ async function bench(options: {
   describeGate?: Promise<undefined>
   presets?: AgentPresetRow[]
   developerToolsEnabled?: boolean
+  /** Caller-owned synced `ui-settings` Config; null withholds its activation. */
+  uiSettingsConfig?: ReturnType<typeof liveUiSettingsConfig> | null
+  /** Caller-owned activation lifecycle; replaces `uiSettingsConfig` when supplied. */
+  uiSettingsLifecycle?: ReturnType<typeof uiSettingsLifecycle>
+  /** Withhold the Client Modules service to test a context without entry lifecycle notifications. */
+  withoutModules?: boolean
 } = {}) {
   const ctx = new Context()
+  const lifecycle = options.uiSettingsLifecycle
+  const uiSettings = options.uiSettingsConfig === undefined
+    ? liveUiSettingsConfig({ enabled: options.developerToolsEnabled ?? true })
+    : options.uiSettingsConfig ?? undefined
+  const modules = lifecycle?.modules ?? modulesLifecycle()
+  ctx.provide('config', {
+    resolveConfigByPackage: (packageName: string) => {
+      if (packageName !== '@deepseek-ai/dsh-client-ui-settings') return undefined
+      return lifecycle === undefined ? uiSettings?.config : lifecycle.resolve()
+    },
+  } as never)
+  if (options.withoutModules !== true) ctx.provide('modules', modules as never)
   // The host's answer, mutable so a spec can move the default the way the
   // settings surface does and watch who re-reads it.
   let ROSTER: { ok: true; value: { presets: AgentPresetRow[] } } = options.presets === undefined
@@ -192,14 +281,16 @@ async function bench(options: {
     })
     await vi.waitFor(() => { expect(ctx.configForms.get('ui-settings').getSnapshot().status).toBe('ready') })
   }
-  /** Publish a new Developer tools choice the way the settings mirror does. */
+  /** Publish a new Developer tools choice the way a Host settings write does: synced Config and mirror both change. */
   const setDeveloperTools = async (enabled: boolean): Promise<void> => {
     developerToolsEnabled = enabled
+    const current = lifecycle === undefined ? uiSettings : lifecycle.current
+    current?.set(enabled)
     remote.emit('settings/document-updated', ['ui-settings', 1])
     await vi.waitFor(() => { expect(ctx.configForms.developerTools.enabled.getSnapshot()).toBe(enabled) })
   }
   return {
-    ctx, slots: ctx.get('slots') as SlotRegistry, calls, moveDefault, remote,
+    ctx, slots: ctx.get('slots') as SlotRegistry, calls, moveDefault, remote, modules,
     settingsRosterStarted: settingsRosterStarted.promise, setDeveloperTools,
   }
 }
@@ -240,6 +331,23 @@ function isComposerSeatFace(
   return isSeatFace(face) && typeof face['dismissComposerNotice'] === 'function'
     && typeof face['yieldComposerNotice'] === 'function'
     && 'composerNoticeDismissed' in face.hooks && 'composerNoticeYielded' in face.hooks
+}
+
+/** Whether one slot entry's injected values are the settings section's face. */
+function isSectionFace(face: Record<string, unknown>): face is Record<string, unknown> & AgentPresetSectionInjected {
+  const hooks = face['hooks']
+  return typeof face['load'] === 'function' && typeof face['view'] === 'function'
+    && typeof face['closeView'] === 'function' && typeof face['makeDefault'] === 'function'
+    && typeof hooks === 'object' && hooks !== null && 'agentPresetSection' in hooks && 'developerTools' in hooks
+}
+
+/** The settings section's injected face from the slot registry. */
+function sectionInjected(slots: SlotRegistry): AgentPresetSectionInjected {
+  const entry = slots.entries('settings.section')[0]
+  if (entry === undefined) throw new Error('expected the settings section registration')
+  const face = entry.inject?.()
+  if (face === undefined || !isSectionFace(face)) throw new Error('the settings section injects no preset face')
+  return face
 }
 
 /** A Workspace UI double recording new-session starts. */
@@ -373,7 +481,7 @@ describe('ui-agent-preset apply', () => {
 
   it('declares the services it uses', () => {
     expect(inject).toEqual([
-      'slots', 'sessions', 'locale', 'remote', 'remote.agentPresets', 'remote.settings', 'configForms', 'uiResponsive',
+      'slots', 'sessions', 'locale', 'remote', 'remote.agentPresets', 'remote.settings', 'config', 'configForms', 'uiResponsive',
     ])
   })
 
@@ -445,16 +553,26 @@ describe('ui-agent-preset apply', () => {
   })
 
   it('hands the section its own store, live Coding Tools preference, and default write', async () => {
-    const { ctx, slots, setDeveloperTools } = await bench()
+    const ui = liveUiSettingsConfig({ enabled: true })
+    const { ctx, slots, setDeveloperTools } = await bench({ uiSettingsConfig: ui })
     ctx.provide('sessions', sessionsDouble(ctx, { byId: {} }) as never)
     declareRoot(slots)
     await ctx.plugin({ inject: [...inject], apply }).await()
 
     const section = (slots.entries('settings.section')[0]!.inject as unknown as () => AgentPresetSectionInjected)()
 
-    expect(section.hooks.developerTools).toBe(ctx.configForms.developerTools.enabled)
-    await setDeveloperTools(false)
+    expect(section.hooks.developerTools.getSnapshot()).toBe(true)
+    const notified = vi.fn()
+    const stop = section.hooks.developerTools.subscribe(notified)
+    // A Host-side volatile change reaches the subscriber through ctx.config; the
+    // settings mirror still reports the old accepted value until its own refresh.
+    ui.set(false)
+    expect(notified).toHaveBeenCalledOnce()
     expect(section.hooks.developerTools.getSnapshot()).toBe(false)
+    expect(ctx.configForms.developerTools.enabled.getSnapshot()).toBe(true)
+    stop()
+    await setDeveloperTools(false)
+    expect(ctx.configForms.developerTools.enabled.getSnapshot()).toBe(false)
     await section.load()
     await section.makeDefault('standard')
     expect(section.hooks.agentPresetSection.getSnapshot().rows)
@@ -464,6 +582,204 @@ describe('ui-agent-preset apply', () => {
       .toEqual({ id: 'standard', title: 'standard', content: '# standard\n[]\n' })
     section.closeView()
     expect(section.hooks.agentPresetSection.getSnapshot().view).toBeNull()
+  })
+
+  it('treats an absent ui-settings activation as an unknown Coding Tools setting and defaults Developer tools off', async () => {
+    const { ctx, slots } = await bench({ uiSettingsConfig: null })
+    ctx.provide('sessions', sessionsDouble(ctx, { byId: {} }) as never)
+    declareRoot(slots)
+    await ctx.plugin({ inject: [...inject], apply }).await()
+
+    const section = sectionInjected(slots)
+    expect(section.hooks.developerTools.getSnapshot()).toBe(false)
+    const notified = vi.fn()
+    const stop = section.hooks.developerTools.subscribe(notified)
+    stop()
+    expect(notified).not.toHaveBeenCalled()
+    await ctx.fiber.dispose()
+  })
+
+  it('defaults Developer tools off until the synced value arrives and notifies subscribers only on boolean changes', async () => {
+    const ui = liveUiSettingsConfig({})
+    const { ctx, slots } = await bench({ uiSettingsConfig: ui })
+    ctx.provide('sessions', sessionsDouble(ctx, { byId: {} }) as never)
+    declareRoot(slots)
+    await ctx.plugin({ inject: [...inject], apply }).await()
+
+    const section = sectionInjected(slots)
+    expect(section.hooks.developerTools.getSnapshot()).toBe(false)
+    const notified = vi.fn()
+    const stop = section.hooks.developerTools.subscribe(notified)
+    expect(ui.listenerCount()).toBe(3)
+    ui.set(false)
+    expect(notified).not.toHaveBeenCalled()
+    ui.set(undefined)
+    expect(notified).not.toHaveBeenCalled()
+    ui.set(true)
+    expect(notified).toHaveBeenCalledOnce()
+    expect(section.hooks.developerTools.getSnapshot()).toBe(true)
+    stop()
+    expect(ui.listenerCount()).toBe(2)
+    ui.set(false)
+    expect(notified).toHaveBeenCalledOnce()
+    await ctx.fiber.dispose()
+    expect(ui.listenerCount()).toBe(0)
+  })
+
+  it('attaches to a ui-settings activation that appears after subscribers attach', async () => {
+    const lifecycle = uiSettingsLifecycle()
+    const { ctx, slots, modules } = await bench({ uiSettingsLifecycle: lifecycle })
+    ctx.provide('sessions', sessionsDouble(ctx, { byId: {} }) as never)
+    declareRoot(slots)
+    await ctx.plugin({ inject: [...inject], apply }).await()
+    const section = sectionInjected(slots)
+    expect(section.hooks.developerTools.getSnapshot()).toBe(false)
+
+    const notified = vi.fn()
+    const stop = section.hooks.developerTools.subscribe(notified)
+    expect(modules.listenerCount()).toBe(3)
+
+    const activation = lifecycle.activate({ enabled: true })
+    expect(section.hooks.developerTools.getSnapshot()).toBe(true)
+    expect(notified).toHaveBeenCalledOnce()
+    expect(activation.listenerCount()).toBe(3)
+
+    activation.set(false)
+    expect(section.hooks.developerTools.getSnapshot()).toBe(false)
+    expect(notified).toHaveBeenCalledTimes(2)
+    stop()
+    expect(activation.listenerCount()).toBe(2)
+    expect(modules.listenerCount()).toBe(2)
+    await ctx.fiber.dispose()
+    expect(activation.listenerCount()).toBe(0)
+    expect(modules.listenerCount()).toBe(0)
+  })
+
+  it('resets a hidden default when the ui-settings activation arrives late as disabled', async () => {
+    const lifecycle = uiSettingsLifecycle()
+    const b = await bench({ uiSettingsLifecycle: lifecycle, presets: ROSTER_MOVED.value.presets })
+    b.ctx.provide('sessions', sessionsDouble(b.ctx, { byId: {} }) as never)
+    declareRoot(b.slots)
+    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    const section = sectionInjected(b.slots)
+    expect(section.hooks.developerTools.getSnapshot()).toBe(false)
+    const notified = vi.fn()
+    const stop = section.hooks.developerTools.subscribe(notified)
+    await Promise.resolve()
+    expect(b.calls.filter(call => call.startsWith('settings:'))).toEqual([])
+
+    lifecycle.activate({ enabled: false })
+    expect(section.hooks.developerTools.getSnapshot()).toBe(false)
+    expect(notified).not.toHaveBeenCalled()
+    await vi.waitFor(() => {
+      expect(b.calls.filter(call => call.startsWith('settings:'))).toEqual(['settings:{"selectedDefault":"standard"}'])
+    })
+    stop()
+    await b.ctx.fiber.dispose()
+  })
+
+  it('rebinds subscribers to a replacement ui-settings activation and releases the old reference', async () => {
+    const lifecycle = uiSettingsLifecycle({ enabled: true })
+    const { ctx, slots } = await bench({ uiSettingsLifecycle: lifecycle })
+    ctx.provide('sessions', sessionsDouble(ctx, { byId: {} }) as never)
+    declareRoot(slots)
+    await ctx.plugin({ inject: [...inject], apply }).await()
+    const section = sectionInjected(slots)
+    expect(section.hooks.developerTools.getSnapshot()).toBe(true)
+
+    const notified = vi.fn()
+    const stop = section.hooks.developerTools.subscribe(notified)
+    const first = lifecycle.current!
+    expect(first.listenerCount()).toBe(3)
+
+    lifecycle.announce()
+    expect(notified).not.toHaveBeenCalled()
+    const second = lifecycle.activate({ enabled: true })
+    expect(first.listenerCount()).toBe(0)
+    expect(second.listenerCount()).toBe(3)
+    expect(notified).not.toHaveBeenCalled()
+
+    first.set(false)
+    expect(notified).not.toHaveBeenCalled()
+    expect(section.hooks.developerTools.getSnapshot()).toBe(true)
+    second.set(false)
+    expect(notified).toHaveBeenCalledOnce()
+    expect(section.hooks.developerTools.getSnapshot()).toBe(false)
+
+    const third = lifecycle.activate({ enabled: true })
+    expect(notified).toHaveBeenCalledTimes(2)
+    expect(second.listenerCount()).toBe(0)
+    expect(third.listenerCount()).toBe(3)
+    lifecycle.remove()
+    expect(notified).toHaveBeenCalledTimes(3)
+    expect(section.hooks.developerTools.getSnapshot()).toBe(false)
+    expect(third.listenerCount()).toBe(0)
+
+    const fourth = lifecycle.activate({ enabled: true })
+    expect(notified).toHaveBeenCalledTimes(4)
+    expect(section.hooks.developerTools.getSnapshot()).toBe(true)
+    expect(fourth.listenerCount()).toBe(3)
+    stop()
+    expect(fourth.listenerCount()).toBe(2)
+    await ctx.fiber.dispose()
+    expect(fourth.listenerCount()).toBe(0)
+  })
+
+  it('resets a hidden default when a replacement ui-settings activation reports Coding Tools off', async () => {
+    const lifecycle = uiSettingsLifecycle({ enabled: true })
+    const b = await bench({ uiSettingsLifecycle: lifecycle, presets: ROSTER_MOVED.value.presets })
+    b.ctx.provide('sessions', sessionsDouble(b.ctx, { byId: {} }) as never)
+    declareRoot(b.slots)
+    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    expect(b.calls.filter(call => call.startsWith('settings:'))).toEqual([])
+
+    lifecycle.activate({ enabled: false })
+    await vi.waitFor(() => {
+      expect(b.calls.filter(call => call.startsWith('settings:'))).toEqual(['settings:{"selectedDefault":"standard"}'])
+    })
+    await b.ctx.fiber.dispose()
+  })
+
+  it('follows value changes of the current activation when Client Modules is unavailable', async () => {
+    const ui = liveUiSettingsConfig({ enabled: true })
+    const { ctx, slots, modules } = await bench({ uiSettingsConfig: ui, withoutModules: true })
+    ctx.provide('sessions', sessionsDouble(ctx, { byId: {} }) as never)
+    declareRoot(slots)
+    await ctx.plugin({ inject: [...inject], apply }).await()
+    const section = sectionInjected(slots)
+    expect(section.hooks.developerTools.getSnapshot()).toBe(true)
+
+    const notified = vi.fn()
+    const stop = section.hooks.developerTools.subscribe(notified)
+    ui.set(false)
+    expect(notified).toHaveBeenCalledOnce()
+    expect(section.hooks.developerTools.getSnapshot()).toBe(false)
+    stop()
+    await ctx.fiber.dispose()
+    expect(ui.listenerCount()).toBe(0)
+    expect(modules.listenerCount()).toBe(0)
+  })
+
+  it('resets a hidden default from a live synced Coding Tools change without a settings event or remount', async () => {
+    const ui = liveUiSettingsConfig({ enabled: true })
+    const b = await bench({ uiSettingsConfig: ui, presets: ROSTER_MOVED.value.presets })
+    b.ctx.provide('sessions', sessionsDouble(b.ctx, { byId: {} }) as never)
+    declareRoot(b.slots)
+    const feature = b.ctx.plugin({ inject: [...inject], apply })
+    await feature.await()
+    expect(b.calls.filter(call => call.startsWith('settings:'))).toEqual([])
+    expect(b.ctx.configForms.developerTools.enabled.getSnapshot()).toBe(true)
+
+    ui.set(false)
+    await vi.waitFor(() => {
+      expect(b.calls.filter(call => call.startsWith('settings:'))).toEqual(['settings:{"selectedDefault":"standard"}'])
+    })
+    const section = sectionInjected(b.slots)
+    expect(section.hooks.developerTools.getSnapshot()).toBe(false)
+    expect(b.ctx.configForms.developerTools.enabled.getSnapshot()).toBe(true)
+    expect(b.slots.entries('settings.section')).toHaveLength(1)
+    await feature.dispose()
+    await b.ctx.fiber.dispose()
   })
 
   it('refreshes a showing surface when its namespace changes, and ignores others', async () => {
@@ -974,18 +1290,50 @@ describe('ui-agent-preset apply', () => {
     }
   })
 
-  it('does not reset a default during bootstrap or after accepting Coding Tools on', async () => {
+  it('does not reset a default while the synced Coding Tools value is unknown or enabled', async () => {
+    const ui = liveUiSettingsConfig({})
+    const b = await bench({ uiSettingsConfig: ui, presets: ROSTER_MOVED.value.presets })
+    b.ctx.provide('sessions', sessionsDouble(b.ctx, { byId: {} }) as never)
+    declareRoot(b.slots)
+    const followed: Promise<void>[] = []
+    const reconcile = AgentPresetSectionController.prototype.reconcileCodingTools
+    const spy = vi.spyOn(AgentPresetSectionController.prototype, 'reconcileCodingTools')
+      .mockImplementation(function (this: AgentPresetSectionController, shouldReset) {
+        const result = reconcile.call(this, shouldReset)
+        followed.push(result)
+        return result
+      })
+    try {
+      await b.ctx.plugin({ inject: [...inject], apply }).await()
+      const section = sectionInjected(b.slots)
+      expect(section.hooks.developerTools.getSnapshot()).toBe(false)
+      await vi.waitFor(() => { expect(followed.length).toBeGreaterThan(0) })
+      await Promise.all([...followed])
+      expect(b.calls.filter(call => call.startsWith('settings:'))).toEqual([])
+      const before = followed.length
+      ui.set(true)
+      expect(section.hooks.developerTools.getSnapshot()).toBe(true)
+      await vi.waitFor(() => { expect(followed.length).toBeGreaterThan(before) })
+      await Promise.all([...followed])
+      expect(b.calls.filter(call => call.startsWith('settings:'))).toEqual([])
+    } finally {
+      spy.mockRestore()
+      await b.ctx.fiber.dispose()
+    }
+  })
+
+  it('resets a hidden default when settings become available after the synced Coding Tools value reports off', async () => {
     const described = Promise.withResolvers<undefined>()
-    const b = await bench({ describeGate: described.promise, presets: ROSTER_MOVED.value.presets })
+    const b = await bench({ describeGate: described.promise, developerToolsEnabled: false, presets: ROSTER_MOVED.value.presets })
     b.ctx.provide('sessions', sessionsDouble(b.ctx, { byId: {} }) as never)
     declareRoot(b.slots)
     await b.ctx.plugin({ inject: [...inject], apply }).await()
-    expect(b.ctx.configForms.developerTools.enabled.getSnapshot()).toBe(false)
-    await Promise.resolve()
     expect(b.calls.filter(call => call.startsWith('settings:'))).toEqual([])
+
     described.resolve(undefined)
-    await vi.waitFor(() => { expect(b.ctx.configForms.developerTools.enabled.getSnapshot()).toBe(true) })
-    expect(b.calls.filter(call => call.startsWith('settings:'))).toEqual([])
+    await vi.waitFor(() => {
+      expect(b.calls.filter(call => call.startsWith('settings:'))).toEqual(['settings:{"selectedDefault":"standard"}'])
+    })
     await b.ctx.fiber.dispose()
   })
 
@@ -1403,23 +1751,45 @@ describe('agent preset switch analytics', () => {
   })
 
   it('records the Coding Tools setting known at the pick and reports nothing while it is unknown', async () => {
-    const described = Promise.withResolvers<undefined>()
-    const b = await analyticsBench({ describeGate: described.promise })
+    const ui = liveUiSettingsConfig({})
+    const b = await analyticsBench({ uiSettingsConfig: ui })
     try {
-      expect(b.ctx.configForms.get('ui-settings').getSnapshot().value).toBeUndefined()
+      expect(b.seat.hooks.developerTools.getSnapshot()).toBe(false)
       await b.seat.select('cordis')
       expect(b.track).not.toHaveBeenCalled()
-      described.resolve(undefined)
-      await vi.waitFor(() => { expect(b.ctx.configForms.get('ui-settings').getSnapshot().status).toBe('ready') })
-      expect(b.track).not.toHaveBeenCalled()
-      // Turning Coding Tools off clears the stage, so the chip falls back to the default.
-      await b.setDeveloperTools(false)
+      // The Host reports the preference on the synced Config; turning it off clears
+      // the stage so the chip falls back to the default.
+      ui.set(true)
+      expect(b.seat.hooks.developerTools.getSnapshot()).toBe(true)
+      ui.set(false)
+      expect(b.seat.hooks.developerTools.getSnapshot()).toBe(false)
       expect(b.seat.hooks.agentPresetSeat.getSnapshot().current).toBe('standard')
       await b.seat.select('cordis')
       expect(b.track).toHaveBeenCalledExactlyOnceWith('agent_preset_switch', {
         switch_from: 'standard', switch_to: 'creator', code_work_view_enabled: false,
       })
-    } finally { described.resolve(undefined); await b.ctx.fiber.dispose() }
+    } finally { await b.ctx.fiber.dispose() }
+  })
+
+  it('reads Coding Tools from a ui-settings activation that appears after the picker mounts', async () => {
+    const lifecycle = uiSettingsLifecycle()
+    const b = await analyticsBench({ uiSettingsLifecycle: lifecycle })
+    try {
+      expect(b.seat.hooks.developerTools.getSnapshot()).toBe(false)
+      lifecycle.activate({ enabled: true })
+      expect(b.seat.hooks.developerTools.getSnapshot()).toBe(true)
+      await b.seat.select('cordis')
+      expect(b.track).toHaveBeenCalledExactlyOnceWith('agent_preset_switch', {
+        switch_from: 'standard', switch_to: 'creator', code_work_view_enabled: true,
+      })
+      lifecycle.activate({ enabled: false })
+      expect(b.seat.hooks.developerTools.getSnapshot()).toBe(false)
+      await b.seat.select('cordis')
+      expect(b.track).toHaveBeenCalledTimes(2)
+      expect(b.track).toHaveBeenLastCalledWith('agent_preset_switch', {
+        switch_from: 'standard', switch_to: 'creator', code_work_view_enabled: false,
+      })
+    } finally { await b.ctx.fiber.dispose() }
   })
 
   it('does not report a default change or its blank-Session synchronization', async () => {

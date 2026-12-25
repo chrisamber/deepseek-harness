@@ -16,6 +16,7 @@ import type { LlmAttemptId, MessageId } from '@deepseek-ai/dsh-llm/types'
 import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { CHAT_SETTINGS_NAMESPACE, type ChatSettings } from '../src/chat-settings.ts'
+import type { ChatConfig } from '../src/types.ts'
 
 usePinnedBrowserLanguages('zh-CN')
 
@@ -121,7 +122,7 @@ async function renderChat(events: readonly SessionEventLikeEntry[]) {
     'settings.general.group.interaction.item': { kind: 'list', scope: 'root' },
   }, AppRoot)
   await runtime.mount({ inject: [...injectConversation], apply: applyConversation }, syncedConfig({ busyEnter: 'queue', maxConcurrentFileUploads: 2 }))
-  await runtime.mount({ inject: [...injectChat], apply: applyChat })
+  await runtime.mount({ inject: [...injectChat], apply: applyChat }, syncedConfig<ChatConfig>({}))
   return runtime.renderRoot()
 }
 

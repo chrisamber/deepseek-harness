@@ -32,6 +32,7 @@ import { createChatStore } from '../src/client/stores.ts'
 import { CHAT_SETTINGS_NAMESPACE, type ChatSettings } from '../src/chat-settings.ts'
 import type { LinkOpeningRowInjected } from '../src/client/settings/LinkOpeningRow.tsx'
 import type { TranscriptViewRowInjected } from '../src/client/settings/TranscriptViewRow.tsx'
+import { syncedChatConfig } from './synced-chat-config.ts'
 
 usePinnedBrowserLanguages('zh-CN')
 
@@ -61,10 +62,10 @@ function sessionFakeFor() {
   } satisfies SessionBehaviorOverrides
 }
 
-async function bench(initialSettings?: ChatSettings, withBrowserRegistry = true, withProcessGroups = true) {
+async function bench(initialSettings?: Partial<ChatSettings>, withBrowserRegistry = true, withProcessGroups = true) {
   const runtime = await SlotTestRuntime.create()
+  const synced = syncedChatConfig(initialSettings)
   const chatSettings = stubConfigForm<ChatSettings>()
-  if (initialSettings !== undefined) chatSettings.publish({ value: initialSettings })
   runtime.ctx.provide('configForms', {
     developerTools: { enabled: createSnapshotStore(true) },
     get: (id: string) => id === CHAT_SETTINGS_NAMESPACE ? chatSettings.scope : stubConfigForm().scope,
@@ -127,7 +128,7 @@ async function bench(initialSettings?: ChatSettings, withBrowserRegistry = true,
   await runtime.mount({ inject: [...injectConversation], apply: applyConversation }, syncedConfig({ busyEnter: 'queue', maxConcurrentFileUploads: 2 }))
   const registerGroups = withProcessGroups ? undefined
     : vi.spyOn(runtime.ctx.uiConversation.groups, 'register').mockImplementation(() => () => {})
-  const chat = await runtime.mount({ inject: [...injectChat], apply: applyChat })
+  const chat = await runtime.mount({ inject: [...injectChat], apply: applyChat }, synced.config)
   registerGroups?.mockRestore()
   runtime.renderRoot()
 
@@ -158,7 +159,7 @@ async function bench(initialSettings?: ChatSettings, withBrowserRegistry = true,
       const preference: object = row.inject!()
       return preference as LinkOpeningRowInjected
     },
-    events, runtime, chat, chatSettings, browserAvailable,
+    events, runtime, chat, synced, chatSettings, browserAvailable,
     layout, open, sidebarRight, sidebarRightTabs, session, chatViewApi, chatFlowApi, rootReference, openSession,
   }
 }
@@ -221,7 +222,7 @@ describe('Chat inject API', () => {
       setCollapseTiming('next-input')
       expect(presentation.getSnapshot()).toMatchObject({ mode: 'detailed', collapseTiming: 'next-input' })
       expect(b.chatSettings.set).toHaveBeenCalledWith('collapseTiming', 'next-input')
-      b.chatSettings.publish({ status: 'ready', value: { linkOpening: 'sidebar', transcriptView: 'standard', performanceUsage: 'detailed', collapseTiming: 'next-input' }, revision: 1, writable: true })
+      b.synced.set({ linkOpening: 'sidebar', transcriptView: 'standard', performanceUsage: 'detailed', collapseTiming: 'next-input' })
       expect(presentation.getSnapshot()).toMatchObject({ mode: 'standard', collapseTiming: 'next-input' })
       setCollapseTiming('completion')
       expect(presentation.getSnapshot()).toMatchObject({ mode: 'standard', collapseTiming: 'completion' })
@@ -407,7 +408,7 @@ describe('Chat inject API', () => {
       expect(open).toHaveBeenLastCalledWith('https://example.test/restored', '_blank', 'noopener,noreferrer')
       expect(b.sidebarRight.openTab).not.toHaveBeenCalled()
 
-      b.chatSettings.publish({ value: { ...settings, linkOpening: 'sidebar' } })
+      b.synced.set({ ...settings, linkOpening: 'sidebar' })
       expect(source.getSnapshot()).toBe('sidebar')
       injected.openExternalLink('http://example.test/live')
       expect(b.sidebarRight.openTab).toHaveBeenLastCalledWith('browser', { params: { url: 'http://example.test/live' } })
@@ -417,9 +418,13 @@ describe('Chat inject API', () => {
       injected.openExternalLink('http://example.test/selected')
       expect(open).toHaveBeenLastCalledWith('http://example.test/selected', '_blank', 'noopener,noreferrer')
 
+      b.synced.set({ ...settings, linkOpening: 'new-tab' })
+      expect(source.getSnapshot()).toBe('new-tab')
+      expect(b.synced.listenerCount()).toBe(5)
       await b.chat.dispose()
       expect(b.runtime.slots.entries('settings.general.group.interaction.item').some(row => row.options.id === 'link-opening')).toBe(false)
-      b.chatSettings.publish({ value: { ...settings, linkOpening: 'sidebar' } })
+      expect(b.synced.listenerCount()).toBe(0)
+      b.synced.set({ ...settings, linkOpening: 'sidebar' })
       expect(source.getSnapshot()).toBe('new-tab')
     } finally {
       open.mockRestore()
@@ -533,14 +538,13 @@ describe('Chat inject API', () => {
   })
 
   it('keeps local link choices usable when settings cannot persist', async () => {
-    const b = await bench()
+    const b = await bench({ linkOpening: 'sidebar' })
     const open = vi.spyOn(window, 'open').mockImplementation(() => null)
     try {
       const { injected } = b.chatViewApi(b.rootReference)
-      b.chatSettings.publish({ status: 'unavailable' })
       b.chatSettings.set.mockResolvedValueOnce(false)
       b.linkPreference.setLinkOpening('new-tab')
-      b.chatSettings.publish({ value: undefined })
+      b.synced.set({})
       injected.openExternalLink('https://example.test/local')
       expect(open).toHaveBeenCalledWith('https://example.test/local', '_blank', 'noopener,noreferrer')
       expect(b.sidebarRight.openTab).not.toHaveBeenCalled()

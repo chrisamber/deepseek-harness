@@ -1,25 +1,32 @@
-/** Performance detail preference, live immediately and reconciled with accepted Host settings. */
-import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+/** Performance detail preference, live immediately and reconciled with Host-synced settings. */
+import type { SyncedConfig } from '@deepseek-ai/dsh-client-config/types'
+import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
+import type { ChatConfig } from '../types.ts'
 import { DEFAULT_PERFORMANCE_USAGE, type ChatSettings, type PerformanceUsageMode } from '../chat-settings.ts'
 
 /** Shared live preference for the settings row and chat statistics. */
 export class PerformanceUsagePolicy {
   private readonly unsubscribe: () => void
-  /** Current choice, reconciled with accepted Host settings when available. */
-  readonly mode = createSnapshotStore<PerformanceUsageMode>(DEFAULT_PERFORMANCE_USAGE)
+  /** Current choice, defaulting to the schema default until Host-synced values arrive. */
+  readonly mode: SnapshotStore<PerformanceUsageMode>
 
-  /** @param host - Chat settings scope persisted through the Host. */
-  constructor(private readonly host: ConfigForm<ChatSettings>) {
-    const adopt = (): void => {
-      const accepted = host.getSnapshot().value?.performanceUsage
-      if (accepted !== undefined) this.mode.set(accepted)
-    }
-    this.unsubscribe = host.subscribe(adopt)
-    adopt()
+  /**
+   * @param config - Host-synced Chat preferences, read at construction and followed live; omitted compositions keep the default.
+   * @param writer - durable write surface for explicit user choices.
+   */
+  constructor(config: SyncedConfig<ChatConfig> | undefined, private readonly writer: Pick<ConfigForm<ChatSettings>, 'set'>) {
+    const synced = config?.performanceUsage
+    this.mode = createSnapshotStore(synced?.get() ?? DEFAULT_PERFORMANCE_USAGE)
+    this.unsubscribe = synced === undefined
+      ? () => {}
+      : synced.subscribe(() => {
+        const accepted = synced.get()
+        if (accepted !== undefined) this.mode.set(accepted)
+      })
   }
 
-  /** Release the accepted-value subscription. */
+  /** Release the Host-synced subscription. */
   dispose(): void { this.unsubscribe() }
 
   /**
@@ -29,6 +36,6 @@ export class PerformanceUsagePolicy {
   setMode(mode: PerformanceUsageMode): void {
     if (mode === this.mode.getSnapshot()) return
     this.mode.set(mode)
-    void this.host.set('performanceUsage', mode)
+    void this.writer.set('performanceUsage', mode)
   }
 }

@@ -67,14 +67,12 @@ async function bench(renderQuote = false) {
     if (upload === undefined) throw new Error('test file upload has no Session fixture')
     return upload(...args)
   }
-  const developerTools = createSnapshotStore(true)
-  runtime.ctx.provide('configForms', {
-    developerTools: {
-      enabled: developerTools,
-      setEnabled: async (enabled: boolean) => { developerTools.set(enabled) },
-    },
-    get: () => stubConfigForm().scope,
+  const developerTools = createSnapshotStore<boolean | undefined>(true)
+  runtime.ctx.provide('config', {
+    resolveConfigByPackage: (packageName: string) =>
+      packageName === '@deepseek-ai/dsh-client-ui-settings' ? { enabled: developerTools } : undefined,
   } as never)
+  runtime.ctx.provide('configForms', { get: () => stubConfigForm().scope } as never)
   const connectWorkspace = vi.fn(async () => ROOT)
   const references = new Map<SessionId, SessionReference>()
   const opened = vi.fn<(id: SessionId) => void>()
@@ -168,6 +166,7 @@ async function bench(renderQuote = false) {
   return {
     runtime, feature, slots: runtime.slots, entryOf, conversationApi, headerApi, residentApi, composerApi, selectWorkspace,
     inputApi, viewSource, sessionFake, connectWorkspace, rootUpload, uploads, rootReference, references, opened,
+    developerTools,
   }
 }
 
@@ -377,9 +376,9 @@ describe('Conversation inject API', () => {
     expect(source.getSnapshot()).toBe(inspect)
     inspect('call-1')
     expect(body.instance.store.getSnapshot().viewRequest).toEqual({ view: 'trajectory', focus: { kind: 'tool-call', callId: 'call-1' } })
-    await b.runtime.ctx.configForms.developerTools.setEnabled(false)
+    b.developerTools.set(false)
     expect(source.getSnapshot()).toBeUndefined()
-    await b.runtime.ctx.configForms.developerTools.setEnabled(true)
+    b.developerTools.set(true)
     expect(source.getSnapshot()).toBe(inspect)
     // Trajectory still owns inspection while both Views are visible; hiding
     // it must leave a third-party View's inspection capability reachable.
@@ -393,12 +392,12 @@ describe('Conversation inject API', () => {
     )
     await b.runtime.flush()
     expect(source.getSnapshot()).toBe(inspect)
-    await b.runtime.ctx.configForms.developerTools.setEnabled(false)
+    b.developerTools.set(false)
     const pipelineInspect = source.getSnapshot()!
     expect(pipelineInspect).toBeTypeOf('function')
     pipelineInspect('call-2')
     expect(body.instance.store.getSnapshot().viewRequest).toEqual({ view: 'pipeline', focus: { kind: 'tool-call', callId: 'call-2' } })
-    await b.runtime.ctx.configForms.developerTools.setEnabled(true)
+    b.developerTools.set(true)
     removePipelineView()
     removePipelineDefinition()
     await b.runtime.flush()

@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-使用 `dsh-client-locale` 可在 web GUI 中切换内置的英文、中文、日语、西班牙语、法语、德语、俄语和巴西葡萄牙语（`pt`，也匹配 `pt-PT` 浏览器请求）locale，或 client 插件添加的语言。用户选择会立即生效；每个已认证浏览器都通过 Host settings 服务把选择以 `locale.preference` 持久化到 `$DSH_HOME/cordis.patch.yml`。全新浏览器会使用浏览器请求的第一个受支持语言，直到 Host 读取送达已存储偏好。插件作者可添加类型化命名空间字典，并通过公开 locale API 翻译；经 slot 渲染的文案无需重新加载即可随语言切换更新。
+使用 `dsh-client-locale` 可在 web GUI 中切换内置的英文、中文、日语、西班牙语、法语、德语、俄语和巴西葡萄牙语（`pt`，也匹配 `pt-PT` 浏览器请求）locale，或 client 插件添加的语言。用户选择会立即生效；每个已认证浏览器都通过 Host settings 服务把选择以 `locale.preference` 持久化到 `$DSH_HOME/cordis.patch.yml`，Host 同步的 volatile 字段会更新已打开的页面，无需重新加载。全新浏览器会使用浏览器请求的第一个受支持语言，直到 Host 同步的偏好送达。插件作者可添加类型化命名空间字典，并通过公开 locale API 翻译；经 slot 渲染的文案无需重新加载即可随语言切换更新。
 
 ## 目录
 
@@ -31,9 +31,9 @@ kind: "package-reference"
 
 窄屏浏览器设置中，语言行缩小标签与控件的间距；Windows 和 macOS 桌面窗口保留标准间距。
 
-打开“设置 → 常规”并选择一种已注册语言。生效中的 locale 会立即应用：UI 文案切换、`<html lang>` 指向外部 id 或内置语言的文档标签，选择写入持久设置分区。没有显式 Host 偏好的浏览器会按完整标签、再按主语言子标签选择 `navigator` 请求的第一个已注册语言，无法匹配时回退到英文。已存储的外部 locale 会等待其定义注册，不会在不可用时生效。
+打开“设置 → 常规”并选择一种已注册语言。生效中的 locale 会立即应用：UI 文案切换、`<html lang>` 指向外部 id 或内置语言的文档标签，选择写入持久设置分区。Host `Config` 把 `preference` 声明为 volatile 字段，并通过 [Client Modules](../modules/README.zh.md#synced-plugin-configuration) 同步到浏览器；Host 端的变更无需重新加载即可到达已打开的页面，清除该偏好会返回自动选择。没有显式 Host 偏好的浏览器会按完整标签、再按主语言子标签选择 `navigator` 请求的第一个已注册语言，无法匹配时回退到英文。已存储的外部 locale 会等待其定义注册，不会在不可用时生效。
 
-原生壳可以提供包含异步 `read()` 和 `onChange(locale)` 回调的 `__DSH_LOCALE__`。初始化在 Client 挂载前提供当前 Host 偏好和有序的系统语言列表。自动选择保持临时状态；只有设置中的选择会写入 `locale.preference`。每次加载页面都重新读取，避免重载后沿用过期的 preload 偏好。普通浏览器继续使用 navigator 检测和原有的设置作用域策略。
+原生壳可以提供包含异步 `read()` 和 `onChange(locale)` 回调的 `__DSH_LOCALE__`。初始化在 Client 挂载前提供当前 Host 偏好和有序的系统语言列表。自动选择保持临时状态，读取原生初始化从不写入 `locale.preference`。Host 同步的偏好送达后会取代 bootstrap 偏好；在不存在 Host 偏好时由 bootstrap 偏好代行，清除 Host 偏好后则按有序系统语言列表返回自动选择。每次加载页面都重新读取，避免重载后沿用过期的 preload 偏好。普通浏览器继续使用 navigator 检测。
 
 ### 注册字典
 
@@ -69,7 +69,7 @@ export function apply(ctx) {
 
 ### Host 半侧做什么
 
-每个已认证浏览器都遵循共享的 [settings scope 策略](../ui-settings/README.zh.md)，通过 Host settings 服务持久化偏好。
+每个已认证浏览器都遵循共享的 [settings scope 策略](../ui-settings/README.zh.md)，通过 Host settings 服务持久化偏好。Host `Config` 把 `preference` 声明为顶层 volatile 字段；Client Modules 把该字段投影为 `SyncedConfig` 交付给 Client 面，Client 面不导出 `Config` schema。本插件禁用其生成的设置页面（`settings.configure({ auto: false })`），因为 Language 行拥有该界面。
 
 -----
 
@@ -83,11 +83,11 @@ export function apply(ctx) {
 
 ### 设计理念
 
-一个 `LocaleRuntime` 同时拥有偏好与字典注册表，并且自身就是 slot 系统的 `LocaleFace`：`getSnapshot`／`subscribe` 通过 `ctx.slots.installLocale` 支撑框架注入的 `t` 席位。不可变快照携带生效中的 locale、可选择的 locale 列表与单调 revision；字典注册与 locale 切换都会推进 revision，但只有切换会发出 `locale/change` 事件。产品编写的 Client UI 文本必须来自这些带类型的字典，或来自已经本地化的 primitive prop；[`verify-client-ui-i18n`](../../../scripts/verify-client-ui-i18n.ts) 强制执行该源码归属。
+一个 `LocaleRuntime` 同时拥有偏好与字典注册表，并且自身就是 slot 系统的 `LocaleFace`：`getSnapshot`／`subscribe` 通过 `ctx.slots.installLocale` 支撑框架注入的 `t` 席位。它在构造时采用 Host 同步的 `preference`，通过插件拥有的订阅跟随实时更新，并通过 settings form 写入显式选择。不可变快照携带生效中的 locale、可选择的 locale 列表与单调 revision；字典注册与 locale 切换都会推进 revision，但只有切换会发出 `locale/change` 事件。产品编写的 Client UI 文本必须来自这些带类型的字典，或来自已经本地化的 primitive prop；[`verify-client-ui-i18n`](../../../scripts/verify-client-ui-i18n.ts) 强制执行该源码归属。
 
 ### 偏好解析
 
-临时 locale 来自浏览器（`navigator.languages` 先按完整标签、再按主语言子标签匹配，以英文作为回退），在 Host settings scope 送达其存储偏好之前生效。Host 读取在插件激活后运行，因此 settings scope 不可用不会阻塞页面，结果会实时替换临时值。已存储的外部 locale 会等待其定义注册。`setLocale` 是唯一写入入口；即使 id 已与生效中的 locale 匹配也会持久化，因为生效中的值可能是临时的，必须能在共享同一 home 的其他浏览器上存活。
+临时 locale 来自浏览器（`navigator.languages` 先按完整标签、再按主语言子标签匹配，以英文作为回退），或来自原生初始化提供的有序系统语言列表；在没有显式偏好时由它生效。Host 同步的 `preference` 在激活时读取，并通过其订阅实时跟随：激活时有同步值就采用该值，没有同步值且有原生 bootstrap 偏好时回退到 bootstrap 偏好，之后每次订阅更新都采用最新值，包括清除后回到临时 locale。已存储的外部 locale 会等待其定义注册。`setLocale` 是唯一写入入口；即使 id 已与生效中的 locale 匹配也会通过持久 settings form 持久化，因为生效中的值可能是临时的，必须能在共享同一 home 的其他浏览器上存活。
 
 ### 字典查找
 
@@ -99,8 +99,9 @@ export function apply(ctx) {
 
 | 文件 | 职责 |
 |---|---|
-| [`src/client/index.ts`](src/client/index.ts) | `LocaleRuntime`、字典注册表、Language 行注册、`locale/change` 事件 |
-| [`src/index.ts`](src/index.ts) | node 半侧：注册 `locale` 设置命名空间 |
+| [`src/client/index.ts`](src/client/index.ts) | `LocaleRuntime`、同步偏好采用、字典注册表、Language 行注册、`locale/change` 事件 |
+| [`src/index.ts`](src/index.ts) | node 半侧：声明 volatile Host `Config`（`preference`）并禁用生成的设置页面 |
+| [`src/types.ts`](src/types.ts) | Host 与 Client 面共享的 `LocaleConfig` 类型 |
 | [`src/locale-settings.ts`](src/locale-settings.ts) | `locale.preference` 的持久 schema |
 | [`src/locales/`](src/locales/) | 内置的 `zh`／`en`／`ja` 字典 |
 
@@ -111,9 +112,10 @@ export function apply(ctx) {
 <a id="further-exploration"></a>
 ## 进一步探索
 
-当仅阅读 locale 约定不足以解答问题时，请继续阅读以下页面，了解它实现的 slot 接口、存储偏好的设置服务以及所属的浏览器组。
+当仅阅读 locale 约定不足以解答问题时，请继续阅读以下页面，了解它实现的 slot 接口、送达 Host 偏好的同步配置投影、存储该偏好的设置服务以及所属的浏览器组。
 
 - [客户端 slot 系统](../ui-slots/README.zh.md)——本包实现的 slot 模型与 `LocaleFace` 席位。
+- [Client Modules](../modules/README.zh.md#synced-plugin-configuration)——同步插件配置，以及承载 `locale.preference` 的 Host 到浏览器投影。
 - [设置组地图](../../settings/README.zh.md)——存储该偏好的设置服务。
 - [客户端组地图](../README.zh.md)——本包所属的浏览器半侧。
 

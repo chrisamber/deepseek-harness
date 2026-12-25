@@ -11,7 +11,7 @@ import type { QuotaNoticeOwnerProps } from '@deepseek-ai/dsh-client-ui-chat/clie
 import type { ThemeRuntime } from '@deepseek-ai/dsh-client-ui-theme/client'
 import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { Config as OnboardingConfig } from '../src/config.ts'
+import { OnboardingSettingsSchema as OnboardingConfig } from '../src/onboarding-settings.ts'
 import { ChatSettingsSchema as ChatConfig } from '../../ui-chat/src/chat-settings.ts'
 import { DeveloperToolsSettingsSchema as SettingsConfig } from '../../ui-settings/src/developer-tools-settings.ts'
 import type { DesktopOnboardingInjected } from '../src/client/DesktopOnboardingEntry.tsx'
@@ -548,6 +548,20 @@ it('publishes a terminal state-stream failure without mistaking it for plugin di
   await c.mock.streams.opened('account/watch', 1)
   c.mock.streams.end('account/watch')
   await vi.waitFor(() => { expect(actions.hooks.account.getSnapshot().failed).toBe(true) })
+}, 60_000)
+
+it('publishes account carrier loss and reopens the stream', async ({ start }) => {
+  vi.stubGlobal('dshDesktop', {})
+  const c = await start()
+  const actions = operations(c)
+  const failures: boolean[] = []
+  actions.hooks.account.subscribe(() => { failures.push(actions.hooks.account.getSnapshot().failed) })
+  await c.mock.streams.opened('account/watch', 1)
+  const loss = Object.assign(new Error('account carrier lost'), { code: 'gateway/carrier-lost' as const })
+  expect(c.mock.streams.fail('account/watch', loss)).toBe(1)
+  await vi.waitFor(() => { expect(failures).toContain(true) })
+  await c.mock.streams.opened('account/watch', 2)
+  await vi.waitFor(() => { expect(actions.hooks.account.getSnapshot().failed).toBe(false) })
 }, 60_000)
 
 it('ignores a terminal stream error when plugin disposal already owns teardown', async ({ start }) => {

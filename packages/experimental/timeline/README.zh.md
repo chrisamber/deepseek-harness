@@ -78,6 +78,8 @@ kind: "package-bundle"
 
 时间线将任务和报告的变更写入会话日志。重新打开会话时，会话投影恢复计划、报告和讨论。拥有计划的智能体负责记录子智能体汇报的进展。报告调度参考了采用 MIT 许可证的 [dsh-progress-check](https://github.com/kermanx/dsh-progress-check)。
 
+显示、报告间隔、报告生成和侧栏自动打开设置都是 Host `Config` 的顶层 volatile 字段，由 [Client Modules 同步插件配置](../../client/modules/README.zh.md#synced-plugin-configuration)同步到浏览器。无论在 Host 还是设置页修改，任务卡片、进度栏、任务树、报告时间线和首棵任务树自动打开都会立即更新，无需重新加载页面。在收到同步值之前，各组件使用 schema 默认值；自动打开会等待同步值，在此期间不会打开侧栏。设置页仍通过 Host 配置表单读取和写入这些字段。
+
 Web 服务器可用时，[连接服务](../../client/connection/README.zh.md#browser-authentication-and-request-trust)会挂载时间线的 RPC 通道。时间线只接受已通过认证的所有者提交的编辑和浏览器语言更新。
 
 </details>

@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import { Config, liveConfig } from '../src/config.ts'
-import { appLanguage, outputLanguages } from '../src/policy.ts'
+import {
+  appLanguage,
+  DEFAULT_AUTO_OPEN_SIDEBAR,
+  DEFAULT_PROGRESS_DECIMALS,
+  DEFAULT_REPORTS_ENABLED,
+  DEFAULT_SEGMENTED_PROGRESS,
+  defaultReportCadence,
+  outputLanguages,
+} from '../src/policy.ts'
 import * as Timeline from '../src/index.ts'
 import { setup } from './fixture.ts'
 
@@ -48,7 +56,7 @@ describe('fixed report limits', () => {
     }
   })
   it('enables segmented progress by default and accepts it without changing task configuration', () => {
-    expect(liveConfig(Config({})).segmentedProgress).toBe(true)
+    expect(liveConfig(Config({})).segmentedProgress).toBe(DEFAULT_SEGMENTED_PROGRESS)
     expect(liveConfig(Config({ segmentedProgress: false })).segmentedProgress).toBe(false)
   })
   it('accepts positive whole reminder counts and defaults to 24 iterations', () => {
@@ -72,10 +80,12 @@ describe('fixed report limits', () => {
   })
   it('rejects sub-minute intervals and unsupported output languages', () => {
     expect(liveConfig(Config({}))).toMatchObject({
-      intervalMs: 900000,
-      rollupFactors: [4, 4],
+      reportsEnabled: DEFAULT_REPORTS_ENABLED,
+      intervalMs: defaultReportCadence.intervalMs,
+      rollupFactors: defaultReportCadence.rollupFactors,
       language: 'ui',
-      progressDecimals: 2,
+      progressDecimals: DEFAULT_PROGRESS_DECIMALS,
+      autoOpenSidebar: DEFAULT_AUTO_OPEN_SIDEBAR,
     })
     expect(() => Config({ intervalMs: 59999 })).toThrow()
     expect(() => Config({ intervalMs: 0 })).toThrow()

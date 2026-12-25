@@ -28,6 +28,7 @@ import type {
   UseDisclosure, UsePresentation,
 } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { QuotaNoticeInjected } from '@deepseek-ai/dsh-client-ui-chat/client'
+import type { LinkOpeningRowInjected } from '../src/client/settings/LinkOpeningRow.tsx'
 import type { PerformanceUsageRowInjected } from '../src/client/settings/PerformanceUsageRow.tsx'
 import { CHAT_SETTINGS_NAMESPACE, type ChatSettings } from '../src/chat-settings.ts'
 import { ActivityPill, UsagePill } from '../src/client/chat/StatsPills.tsx'
@@ -35,6 +36,7 @@ import { createFlowMotion, type InputFoldDriver } from '../src/client/chat/flow-
 import { CHAT_FLOW_INJECT, CHAT_NODE_INJECT } from '../src/client/apply.ts'
 import { presentationPolicyFor } from '../src/client/presentation-policy.ts'
 import { UserContent } from '../src/client/chat/UserContent.tsx'
+import { syncedChatConfig } from './synced-chat-config.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-conversation/client' {
   interface ConversationTurnDataMap {
@@ -52,9 +54,10 @@ const UNUSED_NODE_HOOKS: Pick<ChatNodeHookContext, 'useGroupAction' | 'usePresen
   usePresentation: () => { throw new Error('unused presentation') },
 }
 
-async function bench() {
+async function bench(settings: Partial<ChatSettings> = {}, withConfig = true) {
   const runtime = await SlotTestRuntime.create()
   runtime.ctx.provide('fileDrag', { actions: { prepare: async () => ({ start: () => true, release: () => {} }), reportFailure: () => {} }, read: () => undefined } satisfies import('@deepseek-ai/cordis').Context['fileDrag'])
+  const synced = syncedChatConfig(settings)
   const chatSettings = stubConfigForm<ChatSettings>()
   runtime.ctx.provide('configForms', {
     developerTools: { enabled: createSnapshotStore(true) },
@@ -99,10 +102,10 @@ async function bench() {
     apply: applyConversation,
   }, syncedConfig({ busyEnter: 'queue', maxConcurrentFileUploads: 2 }))
   const provide = vi.spyOn(runtime.ctx.uiSession, 'provide')
-  const chat = await runtime.mount({ inject: [...injectChat], apply: applyChat })
+  const chat = await runtime.mount({ inject: [...injectChat], apply: applyChat }, withConfig ? synced.config : undefined)
   const sourceDescriptor = provide.mock.calls[0]?.[0]
   if (sourceDescriptor === undefined) throw new Error('ui-chat did not provide its standard source')
-  return { runtime, conversation, chat, chatSettings, sourceDescriptor }
+  return { runtime, conversation, chat, synced, chatSettings, sourceDescriptor }
 }
 
 function storeOf(runtime: SlotTestRuntime, key: 'conversation.session' | 'conversation.session.header' | 'conversation.view') {
@@ -242,9 +245,7 @@ describe('Chat apply wiring', () => {
     expect(face.hooks.transcriptView.getSnapshot()).toBe(choice)
     expect(b.chatSettings.set).toHaveBeenCalledWith('transcriptView', choice)
 
-    b.chatSettings.publish({
-      status: 'ready', value: { linkOpening: 'sidebar', transcriptView: 'compact', performanceUsage: 'detailed' }, revision: 1, writable: true,
-    })
+    b.synced.set({ linkOpening: 'sidebar', transcriptView: 'compact', performanceUsage: 'detailed' })
     expect(face.hooks.transcriptView.getSnapshot()).toBe('compact')
   })
 
@@ -260,7 +261,7 @@ describe('Chat apply wiring', () => {
       setCollapseTiming('next-input')
       expect(hooks.collapseTiming.getSnapshot()).toBe('next-input')
       expect(b.chatSettings.set).toHaveBeenCalledExactlyOnceWith('collapseTiming', 'next-input')
-      b.chatSettings.publish({ status: 'ready', value: { linkOpening: 'sidebar', transcriptView: 'standard', performanceUsage: 'detailed', collapseTiming: 'next-input' }, revision: 1, writable: true })
+      b.synced.set({ linkOpening: 'sidebar', transcriptView: 'standard', performanceUsage: 'detailed', collapseTiming: 'next-input' })
       expect(hooks.transcriptView.getSnapshot()).toBe('standard')
       expect(hooks.collapseTiming.getSnapshot()).toBe('next-input')
       expect(b.runtime.slots.entries('settings.general.group.display.item').map(entry => entry.options.id))
@@ -268,7 +269,7 @@ describe('Chat apply wiring', () => {
 
       await b.chat.dispose()
       expect(b.runtime.slots.entries('settings.general.group.display.item').some(entry => entry.options.id === 'transcript-view')).toBe(false)
-      await b.runtime.mount({ inject: [...injectChat], apply: applyChat })
+      await b.runtime.mount({ inject: [...injectChat], apply: applyChat }, b.synced.config)
       const remountedRow = b.runtime.slots.entries('settings.general.group.display.item')
         .find(entry => entry.options.id === 'transcript-view')!
       const remounted = remountedRow.inject!()
@@ -291,7 +292,9 @@ describe('Chat apply wiring', () => {
     expect(face.hooks.performanceUsage.getSnapshot()).toBe('detailed')
     face.setPerformanceUsage('compact')
     expect(b.chatSettings.set).toHaveBeenCalledWith('performanceUsage', 'compact')
-    b.chatSettings.publish({ value: { linkOpening: 'sidebar', transcriptView: 'compact', performanceUsage: 'compact' } })
+    b.synced.set({ linkOpening: 'sidebar', transcriptView: 'compact', performanceUsage: 'detailed' })
+    expect(face.hooks.performanceUsage.getSnapshot()).toBe('detailed')
+    b.synced.set({ linkOpening: 'sidebar', transcriptView: 'compact', performanceUsage: 'compact' })
     expect(face.hooks.performanceUsage.getSnapshot()).toBe('compact')
     for (const entry of [
       ...b.runtime.slots.entries('conversation.composer.dock'),
@@ -301,6 +304,27 @@ describe('Chat apply wiring', () => {
       expect(injected.hooks.performanceUsage).toBe(face.hooks.performanceUsage)
     }
     await b.runtime.dispose()
+  })
+
+  it('keeps client defaults when Chat mounts without a Host Config', async () => {
+    const b = await bench({}, false)
+    try {
+      const display = b.runtime.slots.entries('settings.general.group.display.item')
+      const transcript = display.find(entry => entry.options.id === 'transcript-view')!.inject!()
+      const transcriptHooks = transcript.hooks as TranscriptViewRowInjected['hooks']
+      expect(transcriptHooks.transcriptView.getSnapshot()).toBe('detailed')
+      expect(transcriptHooks.collapseTiming.getSnapshot()).toBe('completion')
+      expect(transcriptHooks.foldedReplies.getSnapshot()).toBe('all')
+      const performance = display.find(entry => entry.options.id === 'performance-usage')!.inject!()
+      const performanceHooks = performance.hooks as PerformanceUsageRowInjected['hooks']
+      expect(performanceHooks.performanceUsage.getSnapshot()).toBe('detailed')
+      const interaction = b.runtime.slots.entries('settings.general.group.interaction.item')
+      const linkOpening = interaction.find(entry => entry.options.id === 'link-opening')!.inject!()
+      const linkHooks = linkOpening.hooks as LinkOpeningRowInjected['hooks']
+      expect(linkHooks.linkOpening.getSnapshot()).toBe('sidebar')
+    } finally {
+      await b.runtime.dispose()
+    }
   })
 
   it('shares one Chat store while keeping it distinct from Conversation state', async () => {

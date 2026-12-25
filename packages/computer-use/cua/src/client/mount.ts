@@ -4,6 +4,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-cua/remote'
 import type { TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
+import type { SyncedConfig } from '@deepseek-ai/dsh-client-config/types'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-resources/client'
 import type {} from '@deepseek-ai/dsh-client-shortcuts/client'
@@ -15,13 +16,15 @@ import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session-panel/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ComposerChainProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type { CuaProfileConfig } from '../config-types.ts'
 import { ApplicationApproval, selectApplicationApproval } from './ApplicationApproval.tsx'
 import { FirstUseNotice, selectFirstUseNotice } from './FirstUseNotice.tsx'
 import { appIconResource } from './app-icon-resource.ts'
 import { PermissionController } from './controller.ts'
 import { ComputerUseControl, ComputerUseSettings } from './ComputerUseSettings.tsx'
+import { createInputPreference, cuaInputEnabled, type CuaPreferences } from './input-preference.ts'
 import { readNativePlatforms } from './native-provider.ts'
-import { PermissionToast, type CuaPreferences } from './PermissionPanel.tsx'
+import { PermissionToast } from './PermissionPanel.tsx'
 import { sessionAppsResource } from './session-apps-resource.ts'
 import { COMPUTER_USE_ACTIVITY_ID, observeSessionAppsActivity } from './app-activity.ts'
 import { en, ja, es, fr, de, ru, pt, NS, zh, type CuaPermissionLocaleKey } from './locales.ts'
@@ -45,9 +48,14 @@ function CuaActivityIcon(): ReactNode {
  * Mount the optional permission Remote and its browser controls.
  * @param ctx Browser plugin context.
  * @param contribution Generated permission Remote definitions.
+ * @param config Host-synced ui-cua fields, followed live for the profile switch and permission settings.
  * @returns Cleanup for the optional Remote and UI registrations.
  */
-export async function mountCuaPermissions(ctx: Context, contribution: TypertRemoteContribution): Promise<() => Promise<void>> {
+export async function mountCuaPermissions(
+  ctx: Context,
+  contribution: TypertRemoteContribution,
+  config: SyncedConfig<CuaProfileConfig>,
+): Promise<() => Promise<void>> {
   const transport = ctx.plugin(async (owner) => { await owner.remote.$mount(contribution) })
   const ui = ctx.inject(['remote.cuaAccess', 'remote.pluginInventory', 'slots', 'locale'], (ctx) => {
     ctx.effect(() => ctx.locale.register(NS, { en, zh, ja, es, fr, de, ru, pt }))
@@ -82,9 +90,11 @@ export async function mountCuaPermissions(ctx: Context, contribution: TypertRemo
       }, FirstUseNotice))
     })
     const inputForm = ctx.configForms.get<CuaPreferences>('ui-cua')
+    const inputPreference = createInputPreference(config, inputForm)
+    ctx.effect(() => () => inputPreference.dispose())
     const settings = {
       ...face,
-      hooks: { ...face.hooks, cuaInputPreference: inputForm },
+      hooks: { ...face.hooks, cuaInputPreference: inputPreference.source },
       desktopApp: ctx.shortcuts.runtime === 'desktop',
       setSystemInputBlocked: async (blocked: boolean) => {
         const saved = await inputForm.set('blockSystemInput', blocked)
@@ -95,13 +105,18 @@ export async function mountCuaPermissions(ctx: Context, contribution: TypertRemo
       setAnimationsBlocked: (blocked: boolean) => inputForm.set('blockAnimations', blocked),
     }
     ctx.effect(() => () => controller.dispose())
-    ctx.on('connection/reset', () => { if (inputForm.getSnapshot().value?.enabled) face.refresh() })
+    ctx.on('connection/reset', () => { if (cuaInputEnabled(config)) face.refresh() })
     const control = {
       ...settings,
       setEnabled: async (enabled: boolean) => {
         controller.setChanging(true)
-        try { return await inputForm.set('enabled', enabled) }
-        finally { controller.setChanging(false, inputForm.getSnapshot().value?.enabled === true) }
+        let accepted = false
+        try {
+          accepted = await inputForm.set('enabled', enabled)
+          return accepted
+        } finally {
+          controller.setChanging(false, accepted ? enabled : cuaInputEnabled(config))
+        }
       },
       openDetails,
     }
@@ -141,14 +156,14 @@ export async function mountCuaPermissions(ctx: Context, contribution: TypertRemo
     })
     let activity: ReturnType<typeof mountActivity> | undefined
     const syncActivity = () => {
-      if (inputForm.getSnapshot().value?.enabled === true) {
+      if (cuaInputEnabled(config)) {
         activity ??= mountActivity()
       } else {
         void activity?.dispose()
         activity = undefined
       }
     }
-    ctx.effect(() => inputForm.subscribe(syncActivity))
+    ctx.effect(() => config.enabled.subscribe(syncActivity))
     syncActivity()
   })
   const dispose = ctx.effect(function* () {

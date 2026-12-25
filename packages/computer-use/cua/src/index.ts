@@ -20,9 +20,11 @@ import { withHeldInputGuidance, withSystemInputGuidance } from './guidance.ts'
 import { CuaPermissionStore } from './permission-store.ts'
 import { ApplicationAuthorizationResult, installCuaAccess } from './access.ts'
 import type { CuaApplicationGrant, CuaApplicationId, CuaSystemPermission } from './access-types.ts'
+import type { CuaProfileConfig } from './config-types.ts'
 import type { CuaAppHandle, CuaCompanionLauncher, CuaOperation, CuaOperationInput, CuaOperationSubmitEvent, CuaStartupCapabilities } from './types.ts'
 import { ApplicationIcon, AppResult, NativeScreenshotResult, Request, SystemInputRequest, ScreenshotResult } from './protocol.ts'
 import { CuaConfigFields, type CuaScreenshotTargetConfig, type CuaStandaloneRunCodeConfig } from './config.ts'
+import { DEFAULT_CUA_BLOCK_ANIMATIONS, DEFAULT_CUA_BLOCK_PREVIEW, DEFAULT_CUA_BLOCK_SYSTEM_INPUT, DEFAULT_CUA_ENABLED } from './defaults.ts'
 import { fixedScreenshotTarget, installCuaTools } from './tool-registration.ts'
 import { CuaCoordinates } from './coordinates.ts'
 import { observeNativeWindows } from './native-observation.ts'
@@ -621,23 +623,14 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-/** Settings owned by the ui-cua profile entry. */
-export interface Config {
-  /** Load the native provider and window previews for this profile. */
-  enabled: Volatile<boolean>
-  /** Hide and reject explicit requests for the system mouse or keyboard. */
-  blockSystemInput: Volatile<boolean>
-  /** Stop the window previews that other plugins display for CUA operations. */
-  blockPreview: Volatile<boolean>
-  /** Switch the border and pointer animations that other plugins display for CUA operations to static reduced motion. */
-  blockAnimations: Volatile<boolean>
-}
+/** Settings owned by the ui-cua profile entry; the browser receives every field through its synced Config. */
+export type Config = CuaProfileConfig
 /** Expose the switches through the standard profile configuration form. */
 export const Config = Schema.object({
-  enabled: Schema.boolean().default(true).volatile(),
-  blockSystemInput: Schema.boolean().default(true).volatile(),
-  blockPreview: Schema.boolean().default(false).volatile(),
-  blockAnimations: Schema.boolean().default(false).volatile(),
+  enabled: Schema.boolean().default(DEFAULT_CUA_ENABLED).volatile(),
+  blockSystemInput: Schema.boolean().default(DEFAULT_CUA_BLOCK_SYSTEM_INPUT).volatile(),
+  blockPreview: Schema.boolean().default(DEFAULT_CUA_BLOCK_PREVIEW).volatile(),
+  blockAnimations: Schema.boolean().default(DEFAULT_CUA_BLOCK_ANIMATIONS).volatile(),
 })
 
 /**

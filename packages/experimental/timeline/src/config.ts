@@ -1,9 +1,20 @@
 import Schema from '@deepseek-ai/schemastery'
-import type { Volatile } from '@deepseek-ai/cordis'
 import defaults from './defaults.ts'
-import { appLanguage, defaultReportCadence, languages, MINUTE_MS, PROMPT_LIMIT, progressPrecisions } from './policy.ts'
+import {
+  appLanguage,
+  DEFAULT_AUTO_OPEN_SIDEBAR,
+  DEFAULT_PROGRESS_DECIMALS,
+  DEFAULT_REPORTS_ENABLED,
+  DEFAULT_SEGMENTED_PROGRESS,
+  defaultReportCadence,
+  languages,
+  MINUTE_MS,
+  PROMPT_LIMIT,
+  progressPrecisions,
+} from './policy.ts'
 import type { Language, OutputLanguage, ProgressPrecision } from './policy.ts'
 import { reportPeriods, validReportPeriods } from './periods.ts'
+import type { TimelineConfig } from './types.ts'
 
 /** Profile-owned task tracking, report cadence, and summarization instructions. */
 export interface Config {
@@ -50,37 +61,12 @@ export interface Config {
 }
 
 /** Loader input with live references for settings that can change without a restart. */
-export interface PluginConfig extends Pick<Config, 'maxTasks' | 'maxTrees' | 'maxConcurrent' | 'timeoutMs' | 'maxResponseBytes' | 'reportMaxTokens' | 'reportReasoningEffort'> {
-  /** Generate new interval reports. */
-  reportsEnabled: Volatile<Config['reportsEnabled']>
-  /** Minimum elapsed time between reports, in milliseconds. */
-  intervalMs: Volatile<Config['intervalMs']>
-  /** Ratios between successive report periods. */
-  rollupFactors: Volatile<Config['rollupFactors']>
-  /** Language for task trees, report summaries, and discussion replies. */
-  language: Volatile<Config['language']>
-  /** Number of decimal places in displayed progress. */
-  progressDecimals: Volatile<Config['progressDecimals']>
-  /** Show progress by status on the bar. */
-  segmentedProgress: Volatile<Config['segmentedProgress']>
-  /** Keep Todo tools available when the agent preset provides them. */
-  allowTodo: Volatile<Config['allowTodo']>
-  /** Open the sidebar when the first task tree appears in a conversation. */
-  autoOpenSidebar: Volatile<Config['autoOpenSidebar']>
-  /** Agent iterations without an update before a reminder. */
-  reminderIterations: Volatile<Config['reminderIterations']>
-  /** Writing guidance for the task update tool. */
-  taskPrompt: Volatile<Config['taskPrompt']>
-  /** Instructions shared by all report levels. */
-  summaryPrompt: Volatile<Config['summaryPrompt']>
-  /** Extra report instructions for each level. */
-  levelPrompts: Volatile<Config['levelPrompts']>
-}
+export interface PluginConfig extends Pick<Config, 'maxTasks' | 'maxTrees' | 'maxConcurrent' | 'timeoutMs' | 'maxResponseBytes' | 'reportMaxTokens' | 'reportReasoningEffort'>, TimelineConfig {}
 
 /** No tool-call or browser-visibility gate is applied to timed reports. */
 export const Config: Schema<Partial<Config>, PluginConfig> = Schema.object({
   reportsEnabled: Schema.boolean()
-    .default(true)
+    .default(DEFAULT_REPORTS_ENABLED)
     .description('Generate new interval reports. Saved reports remain available when disabled.')
     .volatile(),
   intervalMs: Schema.number()
@@ -108,11 +94,11 @@ export const Config: Schema<Partial<Config>, PluginConfig> = Schema.object({
     )
     .volatile(),
   progressDecimals: Schema.union(progressPrecisions)
-    .default(2)
+    .default(DEFAULT_PROGRESS_DECIMALS)
     .description('Decimal places shown for task progress, from zero to three.')
     .volatile(),
   segmentedProgress: Schema.boolean()
-    .default(true)
+    .default(DEFAULT_SEGMENTED_PROGRESS)
     .description('Show completed, active, pending or paused, and blocked work as weighted progress segments.')
     .volatile(),
   allowTodo: Schema.boolean()
@@ -120,7 +106,7 @@ export const Config: Schema<Partial<Config>, PluginConfig> = Schema.object({
     .description('Allow agents to use Todo when it is already provided by their preset.')
     .volatile(),
   autoOpenSidebar: Schema.boolean()
-    .default(true)
+    .default(DEFAULT_AUTO_OPEN_SIDEBAR)
     .description('Open the sidebar when the first task tree appears in a conversation.')
     .volatile(),
   reminderIterations: Schema.number()

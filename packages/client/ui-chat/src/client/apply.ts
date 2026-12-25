@@ -3,6 +3,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import type {} from '@deepseek-ai/dsh-client-ui-file-drag/client'
 import type {} from '@deepseek-ai/dsh-client-product-analytics/client'
 import type { Context } from '@deepseek-ai/cordis'
+import type { SyncedConfig } from '@deepseek-ai/dsh-client-config/types'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type { SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
@@ -50,6 +51,7 @@ import { CHAT_SETTINGS_NAMESPACE, DEFAULT_LINK_OPENING, DEFAULT_TRANSCRIPT_VIEW_
 import { LinkOpeningRow, type LinkOpeningRowInjected } from './settings/LinkOpeningRow.tsx'
 import { PerformanceUsageRow, type PerformanceUsageRowInjected } from './settings/PerformanceUsageRow.tsx'
 import { PerformanceUsagePolicy } from './performance-usage.ts'
+import type { ChatConfig } from '../types.ts'
 import { useTurnDataValue } from './chat/use-turn-data.ts'
 import { bindDisclosure } from './chat/use-disclosure.ts'
 import { useFlowHidden, useMotionHidden } from './chat/flow-motion.ts'
@@ -78,7 +80,10 @@ export const CHAT_NODE_INJECT: ChatNodeInjected = {
   },
 }
 
-/** Services required by the Chat target and its presentation registrations. */
+/**
+ * Services required by the Chat target and its presentation registrations;
+ * configForms carries explicit preference writes while runtime reads use the Host-synced Config.
+ */
 export const inject = [
   'slots', 'sessions', 'uiWorkspace', 'uiSession', 'uiConversation', 'locale',
   'configForms', 'connection', 'remote', 'remote.session', 'sidebarRight', 'fileDrag',
@@ -87,8 +92,10 @@ export const inject = [
 /**
  * Mount all Chat-owned contributions.
  * @param ctx - Client root context.
+ * @param config - Host-synced Chat preferences, read at construction and followed live; omit in
+ * standalone compositions without a Host Config, which keep the client defaults.
  */
-export function apply(ctx: Context): void {
+export function apply(ctx: Context, config?: SyncedConfig<ChatConfig>): void {
   const quotaNotice = createSnapshotStore<QuotaNoticeState | null>(null)
   let quotaNoticeSeq = 0
   // Each hold is its own token, so a release can only drop the hold it was
@@ -160,12 +167,17 @@ export function apply(ctx: Context): void {
   const t = ctx.locale.bind(NS)
   const chatStore = createChatStore()
   const chatScrollPositions = new Map<SessionId, ChatScrollPosition>()
-  const chatSettings = ctx.configForms.get<ChatSettings>(CHAT_SETTINGS_NAMESPACE)
-  const linkOpening = createSnapshotStore(chatSettings.getSnapshot().value?.linkOpening ?? DEFAULT_LINK_OPENING)
-  ctx.effect(() => chatSettings.subscribe(() => {
-    const accepted = chatSettings.getSnapshot().value?.linkOpening
-    if (accepted !== undefined) linkOpening.set(accepted)
-  }))
+  // Runtime reads follow the Host-synced Config; configForms serves only writes.
+  const chatSettingsWriter = ctx.configForms.get<ChatSettings>(CHAT_SETTINGS_NAMESPACE)
+  const linkOpeningRef = config?.linkOpening
+  const linkOpening = createSnapshotStore(linkOpeningRef?.get() ?? DEFAULT_LINK_OPENING)
+  ctx.effect(() => {
+    if (linkOpeningRef === undefined) return () => {}
+    return linkOpeningRef.subscribe(() => {
+      const accepted = linkOpeningRef.get()
+      if (accepted !== undefined) linkOpening.set(accepted)
+    })
+  })
   ctx.inject(['sidebarRightTabs'], (scope) => {
     const tabs = scope.sidebarRightTabs
     const browserAvailable: ObservableSnapshot<boolean> = {
@@ -181,16 +193,16 @@ export function apply(ctx: Context): void {
         hooks: { linkOpening, browserAvailable },
         setLinkOpening: (destination) => {
           linkOpening.set(destination)
-          void chatSettings.set('linkOpening', destination).catch((_error: unknown) => {
+          void chatSettingsWriter.set('linkOpening', destination).catch((_error: unknown) => {
             // The local choice remains usable when persistence is unavailable.
           })
         },
       }),
     }, LinkOpeningRow))
   })
-  const transcriptView = new TranscriptViewPolicy(chatSettings, 'dshDesktop' in globalThis ? 'standard' : DEFAULT_TRANSCRIPT_VIEW_MODE)
+  const transcriptView = new TranscriptViewPolicy(config, chatSettingsWriter, 'dshDesktop' in globalThis ? 'standard' : DEFAULT_TRANSCRIPT_VIEW_MODE)
   const presentation = derivePresentationPolicy(transcriptView.mode, transcriptView.collapseTiming, transcriptView.foldedReplies)
-  const performancePolicy = new PerformanceUsagePolicy(chatSettings)
+  const performancePolicy = new PerformanceUsagePolicy(config, chatSettingsWriter)
   ctx.effect(() => () => { transcriptView.dispose(); performancePolicy.dispose() })
   const performanceUsage = performancePolicy.mode
   registerChatNodeRenderers(ctx, performanceUsage)

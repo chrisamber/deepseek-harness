@@ -2,18 +2,19 @@
 /** Icon sprite: default symbols, theme replacements, replacement validation, and disposal. */
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { stubConfigForm } from '@deepseek-ai/dsh-client-test-runtime'
+import { stubConfigForm, syncedConfig } from '@deepseek-ai/dsh-client-test-runtime'
 import { ICON_SYMBOLS } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ThemeSettings } from '@deepseek-ai/dsh-client-ui-theme/client'
 import { ThemeRuntime } from '@deepseek-ai/dsh-client-ui-theme/client'
 import { installIconSprite } from '../src/client/icon-sprite.ts'
+import type { ThemeConfig } from '../src/types.ts'
 
 const SEARCH = 'dsw-icon-search-outline-regular'
 const TWO_TONE = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" class="x"><circle cx="8" cy="8" r="6" fill="var(--dsw-alias-link)"/><path d="M4 8h8" stroke="currentColor"/></svg>'
 
 async function mount() {
   const ctx = new Context()
-  const theme = new ThemeRuntime(ctx, stubConfigForm<ThemeSettings>().scope)
+  const theme = new ThemeRuntime(ctx, stubConfigForm<ThemeSettings>().scope, syncedConfig<ThemeConfig>({}))
   const fiber = ctx.plugin({ apply(scope) { installIconSprite(scope, theme.getTheme().active.icons) } })
   await fiber.await()
   const sprite = (): SVGSVGElement | null => document.querySelector('svg[data-dsh-icon-sprite]')

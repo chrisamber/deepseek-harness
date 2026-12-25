@@ -41,6 +41,7 @@ import { SettingsSectionView } from './SettingsSectionView.tsx'
 import { GeneralGroup, DisplayGroup, InteractionGroup, NotificationsGroup, DataGroup, UpdatesGroup } from './GeneralGroup.tsx'
 import { CurrentVersionRow, type CurrentVersionRowInjected } from './CurrentVersionRow.tsx'
 import { DeveloperToolsRow, type DeveloperToolsRowInjected } from './DeveloperToolsRow.tsx'
+import { createDeveloperToolsSource, readDeveloperToolsEnabled } from './developer-tools-config.ts'
 import { SettingsDocumentAction } from './SettingsDocumentAction.tsx'
 import type { SettingsDocumentActionInjected } from './SettingsDocumentAction.tsx'
 import { SettingsDocumentStore } from './settings-document-store.ts'
@@ -73,7 +74,7 @@ const NS = 'settings'
  * ui-settings' apply, whose activation order relative to this one is NOT
  * constrained; registrations depend on their slots through `slots.inject()`.
  */
-export const inject = ['slots', 'locale', 'connection', 'remote', 'remote.settings', 'configForms', 'shortcuts', 'modules', 'remoteAccess']
+export const inject = ['slots', 'locale', 'connection', 'remote', 'remote.settings', 'configForms', 'shortcuts', 'modules', 'config', 'remoteAccess']
 
 /**
  * Register the `settings` dictionaries, the chrome content, and the General
@@ -81,19 +82,20 @@ export const inject = ['slots', 'locale', 'connection', 'remote', 'remote.settin
  * @param ctx - client root context.
  */
 export function apply(ctx: ClientContext): void {
+  const developerTools = createDeveloperToolsSource(ctx)
+  const setDeveloperTools = async (enabled: boolean): Promise<void> => {
+    const previous = readDeveloperToolsEnabled(ctx)
+    const timestamp = Date.now()
+    await ctx.configForms.developerTools.setEnabled(enabled)
+    if (previous !== undefined && previous !== enabled) {
+      ctx.get('productAnalytics')?.track('code_work_view_toggle', { is_enabled: enabled }, timestamp)
+    }
+  }
   ctx.slots.inject('settings.general.group.display.item', () => ctx.slots.register({
     name: 'settings.general.group.display.item', id: 'developer-tools', order: 15, locale: NS,
     inject: (): DeveloperToolsRowInjected => ({
-      hooks: { developerTools: ctx.configForms.developerTools.enabled },
-      setEnabled: async (enabled) => {
-        const settings = ctx.configForms.get<{ enabled: boolean }>('ui-settings')
-        const previous = settings.getSnapshot().value?.enabled
-        const timestamp = Date.now()
-        await ctx.configForms.developerTools.setEnabled(enabled)
-        if (previous !== undefined && previous !== enabled && settings.getSnapshot().value?.enabled === enabled) {
-          ctx.get('productAnalytics')?.track('code_work_view_toggle', { is_enabled: enabled }, timestamp)
-        }
-      },
+      hooks: { developerTools },
+      setEnabled: setDeveloperTools,
     }),
   }, DeveloperToolsRow))
   // Version information follows the core preferences; Desktop binds hidden 5-click channel unlock.

@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
+import type { SyncedConfig } from '@deepseek-ai/dsh-client-config/types'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
@@ -28,7 +29,7 @@ import { dictionaries } from './locales.ts'
 import './timeline.css'
 import { appLanguage, minuteAt, TIMELINE_CONFIG_ID } from '../policy.ts'
 import { startMinuteClock } from './clock.ts'
-import type { Config } from '../config.ts'
+import type { TimelineConfig, TimelineConfigValues } from '../types.ts'
 import { createTaskRequester } from './actions.ts'
 import { TIMELINE_CHANNEL, TIMELINE_LOCALE } from '../protocol.ts'
 
@@ -49,8 +50,9 @@ export const inject = [
 /**
  * Register Timeline's plugin settings, right sidebar, and composer strip.
  * @param ctx Client context.
+ * @param config - live Timeline settings synced from the Host Config.
  */
-export function apply(ctx: Context): void {
+export function apply(ctx: Context, config: SyncedConfig<TimelineConfig>): void {
   const id = '@deepseek-ai/dsh-timeline'
   const clock = createSnapshotStore(minuteAt(Date.now()))
   const selection = createSnapshotStore<SessionId | null>(null)
@@ -96,7 +98,7 @@ export function apply(ctx: Context): void {
       openTaskTree(sessionId)
     })
   })
-  const settings = ctx.configForms.get<Config>(TIMELINE_CONFIG_ID)
+  const settings = ctx.configForms.get<TimelineConfigValues>(TIMELINE_CONFIG_ID)
   const viewStore = createViewStore()
   ctx.slots.inject('tool.call.toolview', () =>
     ctx.slots.register(
@@ -106,7 +108,7 @@ export function apply(ctx: Context): void {
         locale: 'timeline',
         store: viewStore,
         inject: (sessionId, actions): TaskCardInjected => ({
-          hooks: { settings, locale: ctx.locale },
+          hooks: { progressDecimals: config.progressDecimals, locale: ctx.locale },
           openTask: (tree, task) => {
             actions.open(tree, task)
             ctx.sidebarRight.openTabIn(sessionId, 'timeline')
@@ -182,6 +184,7 @@ export function apply(ctx: Context): void {
     'timeline: sidebar page',
   )
   ctx.effect(() => startMinuteClock((time) => { clock.set(time) }), 'timeline: minute clock')
+  const autoOpenSidebar = config.autoOpenSidebar
   ctx.effect(() => {
     let stopProjection: (() => void) | undefined
     const observeSession = () => {
@@ -200,13 +203,13 @@ export function apply(ctx: Context): void {
           hasTree = view.trees.length > 0
         }
         if (!firstTreePending) return
-        // Wait for the accepted setting before opening a panel.
-        const { status, value } = settings.getSnapshot()
-        if (status === 'loading') return
+        // Wait for the synced setting before opening a panel.
+        const openPreference = autoOpenSidebar.getSnapshot()
+        if (openPreference === undefined) return
         firstTreePending = false
         // A fullscreen sidebar would cover the conversation; the dock still opens it on request.
         if (
-          value?.autoOpenSidebar === true &&
+          openPreference &&
           view.trees.length > 0 &&
           !isSidebarOpen(sessionId) &&
           matchMedia(SIDEBAR_AUTO_OPEN_QUERY).matches
@@ -215,7 +218,7 @@ export function apply(ctx: Context): void {
         }
       }
       const stopTree = source.subscribe(observeTree)
-      const stopSettings = settings.subscribe(observeTree)
+      const stopSettings = autoOpenSidebar.subscribe(observeTree)
       stopProjection = () => {
         stopTree()
         stopSettings()
@@ -237,7 +240,16 @@ export function apply(ctx: Context): void {
         locale: 'timeline',
         store: viewStore,
         inject: (sessionId): PanelInjected => ({
-          hooks: { clock, settings, selection, locale: ctx.locale },
+          hooks: {
+            clock,
+            progressDecimals: config.progressDecimals,
+            segmentedProgress: config.segmentedProgress,
+            reportsEnabled: config.reportsEnabled,
+            intervalMs: config.intervalMs,
+            rollupFactors: config.rollupFactors,
+            selection,
+            locale: ctx.locale,
+          },
           consumeSelection: () => {
             if (selection.getSnapshot() === sessionId) selection.set(null)
           },
@@ -260,7 +272,10 @@ export function apply(ctx: Context): void {
         locale: 'timeline',
         store: viewStore,
         inject: (sessionId): TaskDockInjected => ({
-          hooks: { settings },
+          hooks: {
+            progressDecimals: config.progressDecimals,
+            segmentedProgress: config.segmentedProgress,
+          },
           removeTree: tree => requests.removeTree(sessionId, tree, true),
           toggleSidebar: (showingTree) => {
             if (showingTree && isSidebarOpen(sessionId)) sidebar.toggleExpanded()

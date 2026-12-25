@@ -19,6 +19,7 @@ import {
 import { apply as applyChat, inject as injectChat } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { QuotaNoticeInjected } from '@deepseek-ai/dsh-client-ui-chat/client'
 import { CHAT_SETTINGS_NAMESPACE, type ChatSettings } from '../src/chat-settings.ts'
+import type { ChatConfig } from '../src/types.ts'
 
 usePinnedBrowserLanguages('en')
 
@@ -80,7 +81,7 @@ async function bench() {
   let descriptor: Parameters<typeof runtime.ctx.uiSession.provide>[0] | undefined
   const provide = runtime.ctx.uiSession.provide.bind(runtime.ctx.uiSession)
   runtime.ctx.uiSession.provide = (next) => { descriptor ??= next; return provide(next) }
-  const chat = await runtime.mount({ inject: [...injectChat], apply: applyChat })
+  const chat = await runtime.mount({ inject: [...injectChat], apply: applyChat }, syncedConfig<ChatConfig>({}))
   if (descriptor === undefined) throw new Error('ui-chat did not provide its standard source')
   return { runtime, conversation, chat, sourceDescriptor: descriptor }
 }

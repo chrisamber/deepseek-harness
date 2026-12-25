@@ -9,6 +9,8 @@
 import type { SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { WeakMapWithValues } from '@deepseek-ai/dsh-util-values'
+import type { SyncedConfig, SyncedConfigRef } from '@deepseek-ai/dsh-client-config/types'
+import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 // Type-only: pulls the locale plugin's Context merge (ctx.locale).
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 // Type-only: pulls the ctx.remote merge and the forwarded-event key face
@@ -20,7 +22,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 // Type-only: pulls the Workspace UI navigation service merge (ctx.uiWorkspace).
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type {} from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
-import type { Context as ClientContext } from '@deepseek-ai/cordis'
+import type { Context as ClientContext, Volatile } from '@deepseek-ai/cordis'
 import { AgentPresetLabel } from './AgentPresetLabel.tsx'
 import { CreatePluginMenuItem } from './CreatePluginMenuItem.tsx'
 import type { AgentPresetLabelInjected } from './AgentPresetLabel.tsx'
@@ -53,9 +55,29 @@ export type { AgentPresetSectionState, PresetView } from './section-store.ts'
 export type { AgentPresetOption, AgentPresetSettingsState } from './settings-store.ts'
 export { AGENT_PRESET_SETTINGS_NS, writeDefaultPreset } from './settings-store.ts'
 
-/** Required services (cordis fiber inject); `uiResponsive` owns the hero chip's `useMediaQuery` prop. */
+/** Package-name graph row id whose Host Config carries the shared Coding Tools preference. */
+const UI_SETTINGS_PACKAGE = '@deepseek-ai/dsh-client-ui-settings'
+
+/**
+ * The `ui-settings` Host Config fields this package reads through the synced-config service. Mirrors the owner's
+ * shared Config because its interface is not exported on a face-neutral subpath.
+ */
+interface UiSettingsConfig {
+  /** Whether developer tools are enabled. */
+  enabled: Volatile<boolean>
+}
+
+/** Client Modules' entry state notifications, published as entries arrive, synchronize and are replaced. */
+interface ClientEntryLifecycle {
+  readonly entries: { readonly state: Pick<ObservableSnapshot<unknown>, 'subscribe'> }
+}
+
+/**
+ * Required services (cordis fiber inject). `config` reads the shared `ui-settings` Host Config; `uiResponsive`
+ * owns the hero chip's `useMediaQuery` prop.
+ */
 export const inject = [
-  'slots', 'sessions', 'locale', 'remote', 'remote.agentPresets', 'remote.settings', 'configForms', 'uiResponsive',
+  'slots', 'sessions', 'locale', 'remote', 'remote.agentPresets', 'remote.settings', 'config', 'configForms', 'uiResponsive',
 ]
 
 /**
@@ -63,11 +85,59 @@ export const inject = [
  * @param ctx - the browser plugin context.
  */
 export function apply(ctx: ClientContext): void {
-  const toolsSettings = ctx.configForms.get<{ enabled: boolean }>('ui-settings')
   const presetSettings = ctx.configForms.get(AGENT_PRESET_SETTINGS_NS)
+  const uiSettings = (): SyncedConfig<UiSettingsConfig> | undefined =>
+    ctx.config.resolveConfigByPackage<UiSettingsConfig>(UI_SETTINGS_PACKAGE)
+  const codingToolsEnabled = (): boolean | undefined => uiSettings()?.enabled.getSnapshot()
+  // A ui-settings activation can appear, disappear or be replaced under an already-active plugin. Client
+  // Modules publishes those entry changes, so every subscriber rebinds to the activation resolved now.
+  const followCodingTools = (onChange: () => void): (() => void) => {
+    let bound: SyncedConfigRef<boolean | undefined> | undefined
+    let offRef: (() => void) | undefined
+    const bind = (): void => {
+      const enabled = uiSettings()?.enabled
+      if (enabled === bound) return
+      offRef?.()
+      bound = enabled
+      offRef = enabled?.subscribe(onChange)
+    }
+    bind()
+    const offState = (ctx.get('modules') as ClientEntryLifecycle | undefined)?.entries.state.subscribe(() => {
+      bind()
+      onChange()
+    }) ?? (() => {})
+    return () => {
+      offState()
+      offRef?.()
+    }
+  }
+  // Developer tools default to false until the synced Host value arrives; subscribers hear only boolean changes.
+  const developerToolsEnabled = (): boolean => codingToolsEnabled() === true
+  const developerTools: ObservableSnapshot<boolean> = {
+    getSnapshot: developerToolsEnabled,
+    subscribe: (listener) => {
+      let previous = developerToolsEnabled()
+      return followCodingTools(() => {
+        const next = developerToolsEnabled()
+        if (next === previous) return
+        previous = next
+        listener()
+      })
+    },
+  }
+  // Reconciliation also observes availability transitions, so an activation that arrives disabled resets a hidden default.
+  const subscribeCodingTools = (listener: () => void): (() => void) => {
+    let previous = codingToolsEnabled()
+    return followCodingTools(() => {
+      const next = codingToolsEnabled()
+      if (next === previous) return
+      previous = next
+      listener()
+    })
+  }
   let active = true
-  // Host preferences start at false before their first accepted document.
-  const codingToolsDisabled = (): boolean => active && toolsSettings.getSnapshot().value?.enabled === false
+  // Coding Tools stays enabled until the Host reports an explicit off value.
+  const codingToolsDisabled = (): boolean => active && codingToolsEnabled() === false
   const controller = new AgentPresetSettingsController(ctx)
   const staged: AgentPresetStage = { id: undefined, introduce: false }
   const seats = new WeakMapWithValues<SessionBinding, AgentPresetSeatController>()
@@ -103,7 +173,6 @@ export function apply(ctx: ClientContext): void {
   const composerNoticeDismissed = createComposerNoticeStore()
   const composerNoticeYielded = createComposerNoticeYieldStore()
   // Turning Developer tools off clears the shared stage before any apply can compose it.
-  const developerTools = ctx.configForms.developerTools.enabled
   ctx.effect(() => developerTools.subscribe(() => {
     if (developerTools.getSnapshot()) return
     staged.id = undefined
@@ -152,9 +221,19 @@ export function apply(ctx: ClientContext): void {
       for (const seat of seats.values) void seat.load()
       reconcile()
     }
+    // The form snapshot is replaced on every describe refresh, even when this
+    // namespace's accepted state is unchanged. Reconcile only on an effective
+    // change so a simultaneous synced Coding Tools update does not repeat work.
+    let observedPresetSettings = JSON.stringify(presetSettings.getSnapshot())
+    const reconcilePresetSettings = (): void => {
+      const next = JSON.stringify(presetSettings.getSnapshot())
+      if (next === observedPresetSettings) return
+      observedPresetSettings = next
+      reconcile()
+    }
     const disposers = [
-      toolsSettings.subscribe(reconcile),
-      presetSettings.subscribe(reconcile),
+      subscribeCodingTools(reconcile),
+      presetSettings.subscribe(reconcilePresetSettings),
       ctx.remote.$on('settings/document-updated', (ns) => {
         if (ns !== AGENT_PRESET_SETTINGS_NS) return
         refresh()
@@ -180,13 +259,13 @@ export function apply(ctx: ClientContext): void {
       const binding = sessionId === undefined ? undefined : ctx.sessions.binding(sessionId)
       const seat = binding === undefined ? unboundSeat : seatFor(binding)
       return {
-        hooks: { agentPresetSeat: seat.store, developerTools: ctx.configForms.developerTools.enabled },
+        hooks: { agentPresetSeat: seat.store, developerTools },
         load: () => seat.load(),
         select: async (id: string) => {
           const state = seat.store.getSnapshot()
           const from = analyticsMode(state.current)
           const to = analyticsMode(id)
-          const enabled = toolsSettings.getSnapshot().value?.enabled
+          const enabled = codingToolsEnabled()
           const outcome = await seat.select(id)
           // A bound pick counts once the Host applies it; an unbound pick counts when staged for the next Session.
           const accepted = outcome.kind === 'applied' || (outcome.kind === 'staged' && sessionId === undefined)
@@ -284,7 +363,7 @@ export function apply(ctx: ClientContext): void {
   }
 
   const sectionInjected = (): AgentPresetSectionInjected => ({
-    hooks: { agentPresetSection: section.store, developerTools: ctx.configForms.developerTools.enabled },
+    hooks: { agentPresetSection: section.store, developerTools },
     load: () => section.load(),
     view: (id: string) => section.view(id),
     closeView: () => { section.closeView() },

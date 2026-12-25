@@ -5,6 +5,7 @@ import { stubConfigForm } from '@deepseek-ai/dsh-client-test-runtime'
 import { apply, LocaleRuntime } from '../src/client/index.ts'
 import { parseLocaleBootstrap } from '../src/client/bootstrap.ts'
 import type { LocaleSettings } from '../src/locale-settings.ts'
+import { syncedLocalePreference } from './synced-preference.ts'
 
 afterEach(() => { vi.unstubAllGlobals() })
 
@@ -32,6 +33,33 @@ describe('native locale initialization', () => {
       expect(host.set).not.toHaveBeenCalled()
       locale.setLocale('en')
       expect(host.set).toHaveBeenCalledExactlyOnceWith('preference', 'en')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('prefers the Host-synced preference over the native bootstrap value and falls back when it clears', async () => {
+    const ctx = new Context()
+    const synced = syncedLocalePreference('en')
+    try {
+      const locale = new LocaleRuntime(ctx, undefined, { languages: ['zh-CN'], preference: 'zh' }, synced.preference)
+      expect(locale.getSnapshot().active).toBe('en')
+      synced.set(undefined)
+      // Clearing the synced value returns to the provisional locale the native language order resolves.
+      expect(locale.getSnapshot().active).toBe('zh')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('keeps the native bootstrap preference while the synced value is absent', async () => {
+    const ctx = new Context()
+    const synced = syncedLocalePreference()
+    try {
+      const locale = new LocaleRuntime(ctx, undefined, { languages: ['zh-CN'], preference: 'en' }, synced.preference)
+      expect(locale.getSnapshot().active).toBe('en')
+      synced.set('zh')
+      expect(locale.getSnapshot().active).toBe('zh')
     } finally {
       await ctx.fiber.dispose()
     }

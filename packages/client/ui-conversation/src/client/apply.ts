@@ -1,12 +1,12 @@
 import type {} from '@deepseek-ai/dsh-client-ui-context-menu/client'
 /** Registers the target-neutral Conversation assembly, shell, input, and docks. */
 import type {} from '@deepseek-ai/dsh-client-product-analytics/client'
-import type { Context } from '@deepseek-ai/cordis'
-import type { SyncedConfig } from '@deepseek-ai/dsh-client-config/types'
+import type { Context, Volatile } from '@deepseek-ai/cordis'
+import type { SyncedConfig, SyncedConfigRef, SyncedConfigService } from '@deepseek-ai/dsh-client-config/types'
 import type { ConversationConfig } from '../types.ts'
 import type { ISessions, SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
 import { IconPaperclipOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import { createSnapshotStore, type BoundActions } from '@deepseek-ai/dsh-client-store'
+import { createSnapshotStore, type BoundActions, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 // Type-only service and declaration merges used by this assembly.
@@ -95,6 +95,99 @@ const EMPTY_FILE_UPLOADS: DraftFileUploads = {}
 const ABSENT_FILE_UPLOADS = {
   getSnapshot: () => EMPTY_FILE_UPLOADS,
   subscribe: () => () => {},
+}
+
+/** Graph row id of the ui-settings package whose Host Config owns Coding Tools visibility. */
+const DEVELOPER_TOOLS_PACKAGE = '@deepseek-ai/dsh-client-ui-settings'
+
+/** Coding Tools visibility before a Host-synced value is available, matching the preference's default. */
+const ABSENT_DEVELOPER_TOOLS_ENABLED = false
+
+/** The top-level ui-settings Host Config field this assembly reads through the synced Config lookup. */
+interface UiSettingsConfig {
+  /** Whether developer tools are enabled. */
+  enabled: Volatile<boolean>
+}
+
+/** Client Modules entry-state notifications used to notice ui-settings activation lifecycle changes. */
+interface ClientEntriesStateReader {
+  readonly entries: { readonly state: Pick<ObservableSnapshot<unknown>, 'subscribe'> }
+}
+
+/** Live handles for the Coding Tools visibility source. */
+interface DeveloperToolsSource {
+  /** Re-resolve the current activation Config and move field and entry-state subscriptions. */
+  refresh(): void
+  /** Release the field and entry-state subscriptions. */
+  dispose(): void
+}
+
+/**
+ * Resolve the ui-settings package's synced Coding Tools enablement reference.
+ * @param config - synced Config lookup service, when available.
+ * @returns the field reference, or undefined while no ui-settings activation runs.
+ */
+function developerToolsEnabledRef(
+  config: SyncedConfigService | undefined,
+): SyncedConfigRef<boolean | undefined> | undefined {
+  return config?.resolveConfigByPackage<UiSettingsConfig>(DEVELOPER_TOOLS_PACKAGE)?.enabled
+}
+
+/**
+ * Read the current Coding Tools enablement through the live synced Config lookup.
+ * @param ctx - client context carrying the optional synced Config lookup service.
+ * @returns the Host-synced value, or false while the lookup, activation, or field is absent.
+ */
+function readDeveloperToolsEnabled(ctx: Context): boolean {
+  return developerToolsEnabledRef(ctx.get('config'))?.getSnapshot() ?? ABSENT_DEVELOPER_TOOLS_ENABLED
+}
+
+/**
+ * Follow the Coding Tools enablement on ui-settings' current activation Config.
+ * `resolveConfigByPackage` returns a new Config object when ui-settings is replaced and undefined while no activation
+ * runs; every Client Modules entry state notification re-resolves it and moves the field subscription to the new
+ * activation.
+ * @param ctx - client context carrying optional synced Config and Client Modules services.
+ * @param onChange - invoked when the enablement value changes.
+ * @returns live source handles; callers refresh when optional services appear or leave and dispose with the plugin.
+ */
+function createDeveloperToolsSource(ctx: Context, onChange: () => void): DeveloperToolsSource {
+  let previous = readDeveloperToolsEnabled(ctx)
+  let boundModules: ClientEntriesStateReader | undefined
+  let offState: (() => void) | undefined
+  let boundRef: SyncedConfigRef<boolean | undefined> | undefined
+  let offRef: (() => void) | undefined
+  let disposed = false
+  const refresh = (): void => {
+    if (disposed) return
+    const modules: ClientEntriesStateReader | undefined = ctx.get('modules')
+    if (modules !== boundModules) {
+      offState?.()
+      boundModules = modules
+      offState = modules?.entries.state.subscribe(refresh)
+    }
+    const ref = developerToolsEnabledRef(ctx.get('config'))
+    if (ref !== boundRef) {
+      offRef?.()
+      boundRef = ref
+      offRef = ref?.subscribe(refresh)
+    }
+    const next = readDeveloperToolsEnabled(ctx)
+    if (next === previous) return
+    previous = next
+    onChange()
+  }
+  refresh()
+  return {
+    refresh,
+    dispose: () => {
+      disposed = true
+      offState?.()
+      offState = undefined
+      offRef?.()
+      offRef = undefined
+    },
+  }
 }
 
 /**
@@ -190,6 +283,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
   const t = ctx.locale.bind(NS)
   const conversationStore = createConversationStore()
   const submissionPolicy = new ComposerSubmissionPolicy(
+    config.busyEnter,
     ctx.configForms.get<ConversationSettings>(CONVERSATION_SETTINGS_NAMESPACE),
   )
 
@@ -208,10 +302,11 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
 
   const viewTabs = (): ViewTab[] => {
     const tabs: ViewTab[] = []
+    const developerToolsEnabled = readDeveloperToolsEnabled(ctx)
     for (const entry of slots.entries('conversation.view')) {
       /* v8 ignore next -- list registration validates id at load. */
       if (entry.options.id === undefined) continue
-      if (!ctx.configForms.developerTools.enabled.getSnapshot() && entry.options.id === TRAJECTORY_VIEW_ID) continue
+      if (!developerToolsEnabled && entry.options.id === TRAJECTORY_VIEW_ID) continue
       tabs.push({
         id: entry.options.id,
         label: resolveSlotLabel(entry.options.label) ?? entry.options.id,
@@ -254,13 +349,27 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
   ctx.effect(() => {
     const disposeViews = slots.subscribe('conversation.view', refreshViews)
     const disposeLocale = ctx.locale.subscribe(refreshViews)
-    const disposeDeveloperTools = ctx.configForms.developerTools.enabled.subscribe(refreshViews)
     return () => {
-      disposeDeveloperTools()
       disposeLocale()
       disposeViews()
     }
   }, 'ui-conversation: View selection')
+
+  // Coding Tools visibility belongs to ui-settings; follow its synced Config across activation appear, replace, and remove.
+  const developerTools = createDeveloperToolsSource(ctx, refreshViews)
+  ctx.effect(() => () => { developerTools.dispose() }, 'ui-conversation: developer tools visibility')
+  ctx.inject(['config'], (scope) => {
+    scope.effect(() => {
+      developerTools.refresh()
+      return () => { developerTools.refresh() }
+    }, 'ui-conversation: developer tools Config')
+  })
+  ctx.inject(['modules'], (scope) => {
+    scope.effect(() => {
+      developerTools.refresh()
+      return () => { developerTools.refresh() }
+    }, 'ui-conversation: developer tools activations')
+  })
 
   const stop = (sessionId: SessionId): void => {
     scopedConversation(sessions, sessionId).cancel().catch((_error: unknown) => {

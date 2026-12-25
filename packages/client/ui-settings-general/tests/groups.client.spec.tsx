@@ -7,6 +7,7 @@ import { afterAll, beforeAll, expect, vi } from 'vitest'
 import {
   ClientRoster, createClientTest, webApp, type TestClient,
 } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
+import { graphFromRoster } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/roster.ts'
 import { ok } from '@deepseek-ai/dsh-remote-mock'
 import { LOCALE_SETTINGS_NAMESPACE, LocaleSettingsSchema } from '@deepseek-ai/dsh-client-locale/src/locale-settings.ts'
 import type { SettingsNamespaceView } from '@deepseek-ai/dsh-settings/types'
@@ -34,6 +35,7 @@ afterAll(() => {
 
 const GROUP_OWNER = 'test-settings-group-owner'
 const ROW_OWNER = 'test-settings-group-rows'
+const LOCALE_PACKAGE = '@deepseek-ai/dsh-client-locale'
 const CUSTOM_SLOT = 'settings.general.group.custom.item'
 const BUILTIN_IDS = ['general', 'display', 'interaction', 'notifications', 'data', 'updates']
 const ZH_LABELS = ['常规', '会话偏好', '交互与快捷键', '通知', '数据管理', '版本与更新']
@@ -48,12 +50,13 @@ function NullRow() { return null }
 function LegacyRow() { return <span>Legacy general preference</span> }
 function DisplayRow() { return <span>Targeted display preference</span> }
 
+const ROSTER = ClientRoster.of([
+  ...webApp.rows,
+  { name: GROUP_OWNER, inject: [], immediately: false },
+  { name: ROW_OWNER, inject: [], immediately: false },
+])
 const it = createClientTest({
-  roster: ClientRoster.of([
-    ...webApp.rows,
-    { name: GROUP_OWNER, inject: [], immediately: false },
-    { name: ROW_OWNER, inject: [], immediately: false },
-  ]),
+  roster: ROSTER,
   provide: {
     [GROUP_OWNER]: {
       inject: ['slots', 'locale'],
@@ -91,6 +94,17 @@ function localeView(preference: string, revision = 0): SettingsNamespaceView {
   }
 }
 
+/** Deliver the locale package's Host-synced preference through its Config row. */
+async function syncLocale(client: TestClient, preference: string): Promise<void> {
+  const graph = graphFromRoster(ROSTER.rows)
+  await client.ctx.modules.entries.sync({
+    ...graph,
+    entries: graph.entries.map(entry => entry.id === LOCALE_PACKAGE
+      ? { ...entry, config: { preference } }
+      : entry),
+  })
+}
+
 function groupsOf(client: TestClient) {
   const entry = client.ctx.slots.entries('settings.section').find(row => row.options.id === 'general')!
   const face: Partial<GeneralSectionInjected> | undefined = entry.inject?.()
@@ -109,6 +123,8 @@ it('assembles ordered localized groups, legacy and targeted rows, and restores c
   }))
   const client = await start()
   await client.ctx.configForms.describe().ensure()
+  await syncLocale(client, 'zh')
+  await client.flush()
   const groups = groupsOf(client)
   const product = groups.getSnapshot().filter(row => row.id !== 'custom')
   expect(product.map(row => row.id)).toEqual(BUILTIN_IDS)

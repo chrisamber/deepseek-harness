@@ -6,13 +6,14 @@ import {
   IconRightUpOutlineRegular,
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { SyncedConfigRef } from '@deepseek-ai/dsh-client-config/types'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
-import type { ObservableSnapshot, PropsStore } from '@deepseek-ai/dsh-client-store'
-import type { ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
+import type { PropsStore } from '@deepseek-ai/dsh-client-store'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
-import type { Config } from '../config.ts'
 import type { Tree } from '../records.ts'
+import { DEFAULT_PROGRESS_DECIMALS, DEFAULT_SEGMENTED_PROGRESS } from '../policy.ts'
+import type { ProgressPrecision } from '../policy.ts'
 import { measureAll } from '../tasks.ts'
 import { Progress, formatProgress } from './Progress.tsx'
 import type { createViewStore } from './store.ts'
@@ -20,7 +21,8 @@ import type { TreeTransferActions } from './TreeTransfer.tsx'
 
 export interface TaskDockInjected extends Pick<TreeTransferActions, 'removeTree'> {
   hooks: {
-    settings: ObservableSnapshot<ConfigFormSnapshot<Config>>
+    progressDecimals: SyncedConfigRef<ProgressPrecision | undefined>
+    segmentedProgress: SyncedConfigRef<boolean | undefined>
   }
   toggleSidebar: (showingTree: boolean) => void
 }
@@ -35,7 +37,8 @@ export function TaskDock({
   useProjection,
   useStore,
   actions,
-  useSettings,
+  useProgressDecimals,
+  useSegmentedProgress,
   useSession,
   toggleSidebar,
   removeTree,
@@ -44,9 +47,8 @@ export function TaskDock({
   const view = useProjection('timeline')
   const tree = view?.trees.find(item => item.id === view.activeTreeId)
   const state = useStore(value => value)
-  const settings = useSettings(value => value.value)
-  const decimals = settings?.progressDecimals ?? 2
-  const segmented = settings?.segmentedProgress ?? true
+  const decimals = useProgressDecimals(value => value ?? DEFAULT_PROGRESS_DECIMALS)
+  const segmented = useSegmentedProgress(value => value ?? DEFAULT_SEGMENTED_PROGRESS)
   const overall = useMemo(() => measureAll(tree?.tasks ?? [], segmented).get(null), [tree, segmented])
   const draft = useSession(
     value =>

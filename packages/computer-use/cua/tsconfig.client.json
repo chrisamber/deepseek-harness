@@ -10,12 +10,17 @@
     "src/css-modules.d.ts",
     "src/access-types.ts",
     "src/application-types.ts",
+    "src/config-types.ts",
+    "src/defaults.ts",
     "src/first-use.ts",
     "src/remote-types.ts"
   ],
   "references": [
     {
       "path": "../../../vendor/cordis"
+    },
+    {
+      "path": "../../client/config"
     },
     {
       "path": "../../client/locale/tsconfig.client.json"

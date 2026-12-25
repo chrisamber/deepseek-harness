@@ -4,14 +4,18 @@ import { setImmediate } from 'node:timers/promises'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { PluginEntryId } from '@deepseek-ai/dsh-api-remotes/client'
+import type { SyncedConfig, SyncedConfigRef } from '@deepseek-ai/dsh-client-config/types'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { apply as resourcesApply, inject as resourcesInject } from '@deepseek-ai/dsh-client-resources/client'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { stubConfigForm } from '@deepseek-ai/dsh-client-test-runtime'
 import { RemoteError, type RemoteResult, type RemoteStreamHandle, type TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import type { CuaApplicationState, CuaSessionApp, CuaSystemPermissionState } from '../src/access-types.ts'
+import type { CuaProfileConfig } from '../src/config-types.ts'
 import { expect, it, vi } from 'vitest'
 import type { PermissionFace } from '../src/client/controller.ts'
+import type { CuaInputPreference, CuaPreferences } from '../src/client/input-preference.ts'
 import { mountCuaPermissions, inject } from '../src/client/mount.ts'
 import { PendingQuestion } from '@deepseek-ai/dsh-client-ui-user-questions/src/client/contract/slots.ts'
 import type { ApplicationApprovalProps } from '../src/client/ApplicationApproval.tsx'
@@ -36,7 +40,60 @@ function enabledControl(value: Record<string, unknown>): asserts value is Enable
   assert(typeof value.setEnabled === 'function')
 }
 
-async function fixture(fail = false) {
+function preferenceOf(settings: Record<string, unknown>): CuaInputPreference {
+  const hooks = settings.hooks
+  assert(typeof hooks === 'object' && hooks !== null && 'cuaInputPreference' in hooks)
+  const source = (hooks as { cuaInputPreference?: CuaInputPreference }).cuaInputPreference
+  assert(source !== undefined)
+  return source
+}
+
+type LiveConfig = {
+  readonly config: SyncedConfig<CuaProfileConfig>
+  setEnabled(value: boolean | undefined): void
+  setBlockSystemInput(value: boolean | undefined): void
+  setBlockPreview(value: boolean | undefined): void
+  setBlockAnimations(value: boolean | undefined): void
+}
+
+function liveConfig(fields: Partial<CuaPreferences>): LiveConfig {
+  const field = (name: keyof CuaPreferences) => {
+    const store = createSnapshotStore<boolean | undefined>(fields[name])
+    return {
+      source: {
+        get: () => store.getSnapshot(),
+        getSnapshot: () => store.getSnapshot(),
+        subscribe: (listener: () => void) => store.subscribe(listener),
+      } satisfies SyncedConfigRef<boolean | undefined>,
+      set: (value: boolean | undefined) => { store.set(value) },
+    }
+  }
+  const enabled = field('enabled')
+  const blockSystemInput = field('blockSystemInput')
+  const blockPreview = field('blockPreview')
+  const blockAnimations = field('blockAnimations')
+  return {
+    config: {
+      enabled: enabled.source,
+      blockSystemInput: blockSystemInput.source,
+      blockPreview: blockPreview.source,
+      blockAnimations: blockAnimations.source,
+    },
+    setEnabled: enabled.set,
+    setBlockSystemInput: blockSystemInput.set,
+    setBlockPreview: blockPreview.set,
+    setBlockAnimations: blockAnimations.set,
+  }
+}
+
+const defaultPreferences: CuaPreferences = {
+  enabled: true,
+  blockSystemInput: true,
+  blockPreview: false,
+  blockAnimations: false,
+}
+
+async function fixture(options: { fail?: boolean; preferences?: Partial<CuaPreferences> } = {}) {
   const ctx = new Context(), unmount = vi.fn(async () => {})
   class Remote extends Service {
     constructor() { super(ctx, 'remote') }
@@ -49,9 +106,18 @@ async function fixture(fail = false) {
   new Remote()
   const list = vi.fn<Context['remote']['pluginInventory']['list']>()
   await ctx.plugin((scope) => { scope.provide('remote.pluginInventory', { list }) })
-  const preference = createSnapshotStore({ value: { enabled: true } })
-  const setBlocked = vi.fn(async (_field: string, _value: boolean) => true)
-  const getForm = vi.fn(() => ({ ...preference, set: setBlocked }))
+  const synced = liveConfig(options.preferences ?? defaultPreferences)
+  const form = stubConfigForm<CuaPreferences>()
+  form.publish({
+    status: 'ready',
+    value: { ...defaultPreferences },
+    writable: true,
+    base: {},
+    user: {},
+    revision: 0,
+  })
+  const setBlocked = form.set
+  const getForm = vi.fn(() => form.scope)
   ctx.provide('configForms', { get: getForm } as never)
   ctx.provide('shortcuts', { runtime: 'desktop' } as never)
   const status = vi.fn<() => Promise<RemoteResult<CuaApplicationState>>>().mockResolvedValue({ ok: true, value })
@@ -88,10 +154,16 @@ async function fixture(fail = false) {
     'conversation.composer': { kind: 'chain', scope: 'session' },
     'conversation.session.panel.activity.icon': { kind: 'keyed', scope: 'session', inline: true },
   } } as never, () => null)
-  if (fail) vi.spyOn(ctx.slots, 'inject').mockImplementationOnce(() => { throw new Error('slot unavailable') })
-  return { ctx, preference, unmount, status, systemStatus, applicationIcons, sessionAppIcon, sessionApps, list,
-    requestPermission, openSettings, revoke, retryApproval, setBlocked, getForm,
+  if (options.fail) vi.spyOn(ctx.slots, 'inject').mockImplementationOnce(() => { throw new Error('slot unavailable') })
+  return { ctx, ...synced, form, unmount, status, systemStatus, applicationIcons,
+    sessionAppIcon, sessionApps, list, requestPermission, openSettings, revoke, retryApproval, setBlocked, getForm,
   }
+}
+
+type Fixture = Awaited<ReturnType<typeof fixture>>
+
+function plug(f: Fixture) {
+  return f.ctx.plugin({ inject: [...inject], apply: ctx => mountCuaPermissions(ctx, contribution, f.config) })
 }
 
 it('reads the Windows provider from the Host inventory when the helper cannot report permissions', async () => {
@@ -102,7 +174,7 @@ it('reads the Windows provider from the Host inventory when the helper cannot re
     f.list.mockResolvedValueOnce(failed).mockResolvedValue({ ok: true, value: { entries: [
       { moduleName: '@deepseek-ai/dsh-cua-windows', enabled: true, fiberPhase: 'failed', entryId: brandString<PluginEntryId>('cua-windows') },
     ] } })
-    await f.ctx.plugin({ inject: [...inject], apply: ctx => mountCuaPermissions(ctx, contribution) })
+    await plug(f)
     const actions = f.ctx.slots.entries('plugins.item')[0]!.inject!()
     actionsOf(actions)
     actions.refresh()
@@ -122,7 +194,7 @@ it('withdraws the permission Remote and all controls with the optional plugin', 
     const pendingInteractions = createSnapshotStore(new Map([[sessionId, pending]]))
     const uiSession: Pick<Context['uiSession'], 'pendingInteractions'> = { pendingInteractions }
     f.ctx.provide('uiSession', uiSession as Context['uiSession'])
-    const fiber = f.ctx.plugin({ inject: [...inject], apply: ctx => mountCuaPermissions(ctx, contribution) })
+    const fiber = plug(f)
     await fiber
     const approval = f.ctx.slots.entries('conversation.composer')[0]!
     const select = approval.select as (owner: { pendingInteraction: undefined }) => unknown
@@ -212,9 +284,9 @@ it('withdraws the permission Remote and all controls with the optional plugin', 
 })
 
 it('withdraws the Remote contribution when UI registration fails', async () => {
-  const f = await fixture(true)
+  const f = await fixture({ fail: true })
   try {
-    await expect(mountCuaPermissions(f.ctx, contribution)).rejects.toThrow('slot unavailable')
+    await expect(mountCuaPermissions(f.ctx, contribution, f.config)).rejects.toThrow('slot unavailable')
     expect(f.unmount).toHaveBeenCalledOnce()
   } finally { await f.ctx.fiber.dispose() }
 })
@@ -226,7 +298,7 @@ it.each(['plugin', 'root'])('keeps the Remote mounted until an accepted revoke c
   f.unmount.mockImplementation(async () => { response.resolve({ ok: false, error: new RemoteError('gateway/internal', 'unmounted', {}) }) })
   let closing: Promise<void> | undefined
   try {
-    const fiber = await f.ctx.plugin({ inject: [...inject], apply: ctx => mountCuaPermissions(ctx, contribution) })
+    const fiber = await plug(f)
     const actions = f.ctx.slots.entries('plugins.item')[0]!.inject!()
     actionsOf(actions)
     actions.revoke('a'.repeat(64) as import('../src/access-types.ts').CuaApplicationId)
@@ -249,7 +321,7 @@ it.each(['plugin', 'root'])('keeps the Remote mounted until an accepted revoke c
 it('refreshes application storage on reconnect', async () => {
   const f = await fixture()
   try {
-    await f.ctx.plugin({ inject: [...inject], apply: ctx => mountCuaPermissions(ctx, contribution) })
+    await plug(f)
     f.ctx.emit('connection/reset')
     await vi.waitFor(() => { expect(f.status).toHaveBeenCalledOnce() })
   } finally { await f.ctx.fiber.dispose() }
@@ -259,7 +331,7 @@ it('refreshes application storage on reconnect', async () => {
 it('labels the built-in item, follows the active locale, opens its page, and skips permission reads on reconnect while off', async () => {
   const f = await fixture()
   try {
-    await f.ctx.plugin({ inject: [...inject], apply: ctx => mountCuaPermissions(ctx, contribution) })
+    await plug(f)
     const item = f.ctx.slots.entries('plugins.item')[0]!
     const label = item.options.label
     assert(typeof label === 'function')
@@ -277,7 +349,7 @@ it('labels the built-in item, follows the active locale, opens its page, and ski
     f.ctx.provide('pluginNavigation', { openList: vi.fn(), openItem, openBundle: vi.fn() })
     openDetails()
     expect(openItem).toHaveBeenCalledExactlyOnceWith('ui-cua')
-    f.preference.set({ value: { enabled: false } })
+    f.setEnabled(false)
     f.ctx.emit('connection/reset')
     await setImmediate()
     expect(f.status).not.toHaveBeenCalled()
@@ -289,7 +361,7 @@ it('pauses permission queries while the profile switch is being saved', async ()
   const pending = Promise.withResolvers<boolean>()
   f.setBlocked.mockReturnValueOnce(pending.promise)
   try {
-    await f.ctx.plugin({ inject: [...inject], apply: ctx => mountCuaPermissions(ctx, contribution) })
+    await plug(f)
     const control = f.ctx.slots.entries('plugins.item.control')[0]!.inject!()
     actionsOf(control)
     enabledControl(control)
@@ -304,12 +376,81 @@ it('pauses permission queries while the profile switch is being saved', async ()
   } finally { await f.ctx.fiber.dispose() }
 })
 
+it('resumes permission queries with the synced switch when the profile write is refused', async () => {
+  const f = await fixture()
+  const pending = Promise.withResolvers<boolean>()
+  f.setBlocked.mockReturnValueOnce(pending.promise)
+  try {
+    await plug(f)
+    const control = f.ctx.slots.entries('plugins.item.control')[0]!.inject!()
+    actionsOf(control)
+    enabledControl(control)
+    const write = control.setEnabled(false)
+    expect(control.hooks.cuaPermissions.getSnapshot().changing).toBe(true)
+    pending.resolve(false)
+    await expect(write).resolves.toBe(false)
+    expect(f.setBlocked).toHaveBeenCalledWith('enabled', false)
+    expect(control.hooks.cuaPermissions.getSnapshot().changing).toBe(false)
+    await vi.waitFor(() => { expect(f.status).toHaveBeenCalledOnce() })
+  } finally { await f.ctx.fiber.dispose() }
+})
+
+it('resumes permission queries when saving the profile switch fails', async () => {
+  const f = await fixture()
+  f.setBlocked.mockRejectedValueOnce(new Error('offline'))
+  try {
+    await plug(f)
+    const control = f.ctx.slots.entries('plugins.item.control')[0]!.inject!()
+    actionsOf(control)
+    enabledControl(control)
+    await expect(control.setEnabled(false)).rejects.toThrow('offline')
+    expect(control.hooks.cuaPermissions.getSnapshot().changing).toBe(false)
+    await vi.waitFor(() => { expect(f.status).toHaveBeenCalledOnce() })
+  } finally { await f.ctx.fiber.dispose() }
+})
+
+it('follows Host-synced switches and form presentation live, using Host defaults until values arrive', async () => {
+  const f = await fixture({ preferences: {} })
+  try {
+    await plug(f)
+    const settings = f.ctx.slots.entries('plugins.item')[0]!.inject!()
+    const source = preferenceOf(settings)
+    expect(source.getSnapshot().value).toEqual(defaultPreferences)
+    let updates = 0
+    source.subscribe(() => { updates += 1 })
+    f.setEnabled(false)
+    f.setBlockSystemInput(false)
+    f.setBlockPreview(true)
+    f.setBlockAnimations(true)
+    f.setBlockSystemInput(true)
+    expect(source.getSnapshot().value).toEqual({
+      enabled: false, blockSystemInput: true, blockPreview: true, blockAnimations: true,
+    })
+    expect(updates).toBe(5)
+    f.form.publish({ status: 'loading', writable: false, revision: 1 })
+    expect(source.getSnapshot()).toMatchObject({
+      status: 'loading', writable: false, revision: 1,
+      value: { enabled: false, blockSystemInput: true, blockPreview: true, blockAnimations: true },
+    })
+    f.form.publish({ status: 'ready', writable: true, value: undefined, revision: 2 })
+    expect(source.getSnapshot()).toMatchObject({
+      status: 'ready', writable: true, revision: 2,
+      value: { enabled: false, blockSystemInput: true, blockPreview: true, blockAnimations: true },
+    })
+    expect(updates).toBe(7)
+    f.setEnabled(undefined)
+    expect(source.getSnapshot().value?.enabled).toBe(true)
+    f.ctx.emit('connection/reset')
+    await vi.waitFor(() => { expect(f.status).toHaveBeenCalledOnce() })
+  } finally { await f.ctx.fiber.dispose() }
+})
+
 it('registers the Computer use activity and serves live application and icon resources across reconnects', async () => {
   const f = await fixture()
   try {
     const id = 'a'.repeat(64) as CuaApplicationState['allowedApps'][number]['id']
     const sample: CuaSessionApp = { appId: id, appName: 'Notes', lastUsedAt: 1000, status: 'running' }
-    await f.ctx.plugin({ inject: [...inject], apply: ctx => mountCuaPermissions(ctx, contribution) })
+    await plug(f)
     const registered: import('@deepseek-ai/dsh-client-ui-session-panel/client').SessionPanelActivity[] = []
     f.ctx.provide('sessionPanelActivities', {
       register(activity) {
@@ -384,9 +525,9 @@ it('registers the Computer use activity and serves live application and icon res
       ])
     })
     stopObserving()
-    f.preference.set({ value: { enabled: false } })
+    f.setEnabled(false)
     await vi.waitFor(() => { expect(registered).toEqual([]) })
-    f.preference.set({ value: { enabled: true } })
+    f.setEnabled(true)
     await vi.waitFor(() => { expect(registered).toHaveLength(1) })
   } finally { await f.ctx.fiber.dispose() }
 })

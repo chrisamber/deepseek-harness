@@ -867,11 +867,14 @@ export interface Config {
 ## `@deepseek-ai/dsh-client-ui-settings-account`
 
 - `refs`: `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/client/ui-settings-account/src/config.ts`](../packages/client/ui-settings-account/src/config.ts)
+- `source`: [`packages/client/ui-settings-account/src/index.ts`](../packages/client/ui-settings-account/src/index.ts)
 
 ```ts config-catalog
+/** Public contact options and live device-local onboarding progress; the browser receives volatile fields through its synced Config. */
+export type Config = AccountConfig
+
 /** Public contact options and live device-local onboarding progress. */
-export interface Config extends ContactConfig {
+export interface AccountConfig extends ContactConfig {
   /** Onboarding progress format version. */
   version: Volatile<1>
   /** Last accepted onboarding page. */
@@ -982,8 +985,11 @@ export interface ExcelLimits {
 - `source`: [`packages/client/ui-theme/src/index.ts`](../packages/client/ui-theme/src/index.ts)
 
 ```ts config-catalog
-/** Runtime preferences projected to the browser. */
-export interface Config {
+/** Live theme and typography preferences; the browser receives every field through its synced Config. */
+export type Config = ThemeConfig
+
+/** Live theme and typography preferences; the browser receives every field through its synced Config. */
+export interface ThemeConfig {
   /** Browser palette preference. */
   preference: Volatile<ThemePreference>
   /** Browser font size in pixels. */
@@ -1142,8 +1148,11 @@ export interface Config {
 - `source`: [`packages/computer-use/cua/src/index.ts`](../packages/computer-use/cua/src/index.ts)
 
 ```ts config-catalog
-/** Settings owned by the ui-cua profile entry. */
-export interface Config {
+/** Settings owned by the ui-cua profile entry; the browser receives every field through its synced Config. */
+export type Config = CuaProfileConfig
+
+/** Settings owned by the ui-cua profile entry; the browser receives every field through its synced Config. */
+export interface CuaProfileConfig {
   /** Load the native provider and window previews for this profile. */
   enabled: Volatile<boolean>
   /** Hide and reject explicit requests for the system mouse or keyboard. */
@@ -1731,7 +1740,10 @@ export interface Config {
 
 ```ts config-catalog
 /** Live preferences presented on the bundle's Plugins page. */
-export interface Config {
+export type Config = CotTranslationConfig
+
+/** Live translation preferences; the browser receives every field through its synced Config. */
+export interface CotTranslationConfig {
   /** Explicit translation provider, defaulting to Bing. */
   provider: Volatile<CotTranslationPreferences['provider']>
   /** Target language code; auto follows the browser UI locale. */
@@ -5495,32 +5507,7 @@ export interface Config {
 
 ```ts config-catalog
 /** Loader input with live references for settings that can change without a restart. */
-export interface PluginConfig extends Pick<Config, 'maxTasks' | 'maxTrees' | 'maxConcurrent' | 'timeoutMs' | 'maxResponseBytes' | 'reportMaxTokens' | 'reportReasoningEffort'> {
-  /** Generate new interval reports. */
-  reportsEnabled: Volatile<Config['reportsEnabled']>
-  /** Minimum elapsed time between reports, in milliseconds. */
-  intervalMs: Volatile<Config['intervalMs']>
-  /** Ratios between successive report periods. */
-  rollupFactors: Volatile<Config['rollupFactors']>
-  /** Language for task trees, report summaries, and discussion replies. */
-  language: Volatile<Config['language']>
-  /** Number of decimal places in displayed progress. */
-  progressDecimals: Volatile<Config['progressDecimals']>
-  /** Show progress by status on the bar. */
-  segmentedProgress: Volatile<Config['segmentedProgress']>
-  /** Keep Todo tools available when the agent preset provides them. */
-  allowTodo: Volatile<Config['allowTodo']>
-  /** Open the sidebar when the first task tree appears in a conversation. */
-  autoOpenSidebar: Volatile<Config['autoOpenSidebar']>
-  /** Agent iterations without an update before a reminder. */
-  reminderIterations: Volatile<Config['reminderIterations']>
-  /** Writing guidance for the task update tool. */
-  taskPrompt: Volatile<Config['taskPrompt']>
-  /** Instructions shared by all report levels. */
-  summaryPrompt: Volatile<Config['summaryPrompt']>
-  /** Extra report instructions for each level. */
-  levelPrompts: Volatile<Config['levelPrompts']>
-}
+export interface PluginConfig extends Pick<Config, 'maxTasks' | 'maxTrees' | 'maxConcurrent' | 'timeoutMs' | 'maxResponseBytes' | 'reportMaxTokens' | 'reportReasoningEffort'>, TimelineConfig {}
 
 /** Profile-owned task tracking, report cadence, and summarization instructions. */
 export interface Config {
@@ -5564,6 +5551,34 @@ export interface Config {
   reportMaxTokens: number
   /** Optional reasoning effort supported by the selected report model. */
   reportReasoningEffort?: string
+}
+
+/** Live Timeline preferences; the browser receives every field through its synced Config. */
+export interface TimelineConfig {
+  /** Generate new interval reports. */
+  reportsEnabled: Volatile<boolean>
+  /** Minimum elapsed time between reports, in milliseconds. */
+  intervalMs: Volatile<number>
+  /** Ratios between successive report periods. */
+  rollupFactors: Volatile<number[]>
+  /** Language for task trees, report summaries, and discussion replies. */
+  language: Volatile<Language>
+  /** Number of decimal places in displayed progress. */
+  progressDecimals: Volatile<ProgressPrecision>
+  /** Show progress by status on the bar. */
+  segmentedProgress: Volatile<boolean>
+  /** Keep Todo tools available when the agent preset provides them. */
+  allowTodo: Volatile<boolean>
+  /** Open the sidebar when the first task tree appears in a conversation. */
+  autoOpenSidebar: Volatile<boolean>
+  /** Agent iterations without an update before a reminder. */
+  reminderIterations: Volatile<number>
+  /** Writing guidance for the task update tool. */
+  taskPrompt: Volatile<string>
+  /** Instructions shared by all report levels. */
+  summaryPrompt: Volatile<string>
+  /** Extra report instructions for each level. */
+  levelPrompts: Volatile<string[]>
 }
 
 /** A fixed output language, the app preference, or the language the agent chooses from the chat. */

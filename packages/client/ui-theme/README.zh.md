@@ -101,7 +101,7 @@ Desktop 的固定快捷键 `Cmd`/`Ctrl` + `+`（或 `=`）和 `Cmd`/`Ctrl` + `-`
 
 ### 偏好持久化
 
-服务先以 schema 默认值立即提供自身，随后加载 `ui-theme` 命名空间，并把每次通过的主题、字号或字体变更经 Host settings API 写入。收到推送的设置变更时或重连后都会重新拉取该命名空间。自身写入尚未完成时，服务忽略重新拉取的配置段，避免较早写入的回显覆盖之后的修改；写入全部完成后再采用持久配置段。该持久化边界由 [Host 支撑的偏好参考](../ui-settings/README.zh.md) 拥有。
+服务从 Host 引导注入开始（未写入时使用 schema 默认值），并通过 [Client Modules](../modules/README.zh.md#synced-plugin-configuration) 跟随 Host `Config` 的顶层 volatile 字段。Host 对偏好、字号或字体的修改无需刷新页面即可生效。在任一同步字段有值之前，服务保留引导值；有字段到达后，缺失字段使用 Host schema 默认值。每次通过的变更经 Host settings API 写入 `ui-theme` 命名空间。自身写入尚未完成时，服务暂缓同步更新，避免较早写入的回显覆盖之后的修改；写入全部完成后采用最新的同步值，被拒的写入则回滚到持久值。持久化写入路径由 [Host 支撑的偏好参考](../ui-settings/README.zh.md) 拥有。
 
 </details>
 

@@ -1,4 +1,5 @@
-/** Browser-safe translation preferences and Remote metadata. */
+/** Browser-safe translation preferences, Remote metadata, and shared Config types. */
+import type { Volatile } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-typert-protocol'
 import type { TranslationProvider } from '@deepseek-ai/dsh-experimental-translator/types'
 
@@ -8,6 +9,14 @@ export interface CotTranslationPreferences {
   provider: TranslationProvider
   /** BCP 47 language code, or auto to follow the UI language. */
   targetLanguage: string
+}
+
+/** Live translation preferences; the browser receives every field through its synced Config. */
+export interface CotTranslationConfig {
+  /** Explicit translation provider, defaulting to Bing. */
+  provider: Volatile<CotTranslationPreferences['provider']>
+  /** Target language code; auto follows the browser UI locale. */
+  targetLanguage: Volatile<string>
 }
 
 /** Authoritative Host metadata read before any reasoning is submitted. */

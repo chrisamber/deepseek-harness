@@ -5,13 +5,15 @@
  * its own settings surface.
  */
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
+import type { SyncedConfig, SyncedConfigRef } from '@deepseek-ai/dsh-client-config/types'
 import type { LocalizedText } from '@deepseek-ai/dsh-package-manifest'
 import {
   type BoundActions, type LocaleDictOf, type LocaleNamespaceMap, type Translate, type TranslateNS,
 } from '@deepseek-ai/dsh-client-ui-slots/client'
 // Type-only: the ctx.configForms Context merge and the settings slot types.
 // Cross-plugin collaboration goes through the service, never a value import
-// (client bundle purity gate).
+// (client bundle purity gate). Runtime reads use the synced preference;
+// configForms serves only the durable write.
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import { parseLocaleBootstrap, type LocaleBootstrap, type LocaleBridge } from './bootstrap.ts'
 // Type-only: pulls the SlotRegistry service merge (ctx.slots).
@@ -20,6 +22,7 @@ import {
   LOCALE_ID_PATTERN, LOCALE_IDS, LOCALE_PREFERENCE_FIELD, LOCALE_SETTINGS_NAMESPACE,
   type BuiltInLocaleId, type LocaleId, type LocaleSettings,
 } from '../locale-settings.ts'
+import type { LocaleConfig } from '../types.ts'
 import { en, ja, es, fr, de, ru, pt, zh, type CommonKey } from '../locales/index.ts'
 import {
   en as settingsEn, ja as settingsJa, es as settingsEs, fr as settingsFr,
@@ -159,9 +162,10 @@ function syncDocumentLanguage(snapshot: LocaleSnapshot): void {
  * in the shared common namespace before showing the key itself. Reads go
  * through {@link getLocale}; preferences change only through
  * {@link setLocale}, while language packs extend the catalog through
- * {@link addLanguage}. Continuous sync uses the `locale/change` event or
- * the LocaleFace getSnapshot/subscribe pair installed through
- * `ctx.slots.installLocale`.
+ * {@link addLanguage}. A Host-synced preference replaces the provisional
+ * locale live and yields back to it when cleared. Continuous sync uses the
+ * `locale/change` event or the LocaleFace getSnapshot/subscribe pair
+ * installed through `ctx.slots.installLocale`.
  */
 export class LocaleRuntime {
   private dicts = new Map<string, Map<string, LocaleDict>>()
@@ -171,30 +175,39 @@ export class LocaleRuntime {
   private snapshot: LocaleSnapshot
   private listeners = new Set<() => void>()
   private readonly ctx: ClientContext
-  private readonly host: ConfigForm<LocaleSettings> | undefined
-  /** Browser-derived locale standing wherever no explicit Host selection does. */
+  private readonly writer: Pick<ConfigForm<LocaleSettings>, 'set'> | undefined
+  /** Provisional locale from browser or native language order, standing wherever no explicit preference does. */
   private provisional: LocaleId
   /** Last explicit selection, including one awaiting an external registration. */
   private preference: LocaleId | undefined
 
   /**
-   * @param ctx - owning context (change events are emitted on it; the scope
-   * listener is released through ctx.effect on dispose).
-   * @param host - durable preference scope owned by the providing plugin;
+   * @param ctx - owning context (change events are emitted on it; the synced
+   * subscription is released through ctx.effect on dispose).
+   * @param writer - durable preference writer owned by the providing plugin;
    * absent compositions (standalone dictionary registries) stay process-local.
    * @param bootstrap - native initialization; absent in ordinary browsers.
+   * @param syncedPreference - Host-synced preference reference read at
+   * construction and followed live; omit when no synced Config is delivered.
    */
-  constructor(ctx: ClientContext, host?: ConfigForm<LocaleSettings>, private readonly bootstrap?: LocaleBootstrap) {
+  constructor(
+    ctx: ClientContext,
+    writer?: Pick<ConfigForm<LocaleSettings>, 'set'>,
+    private readonly bootstrap?: LocaleBootstrap,
+    syncedPreference?: SyncedConfigRef<string | undefined>,
+  ) {
     this.ctx = ctx
-    this.host = host
+    this.writer = writer
     for (const locale of BUILT_IN_LOCALES) this.catalog.set(localeKey(locale.id), locale)
     const locales = this.localeList()
     this.provisional = resolveInitialLocale(locales, bootstrap?.languages)
-    this.preference = bootstrap?.preference ?? undefined
+    this.preference = syncedPreference?.get() ?? bootstrap?.preference ?? undefined
     this.snapshot = Object.freeze({ active: this.resolveActive(), locales, revision: 0 })
-    if (host !== undefined) {
-      ctx.effect(() => host.subscribe(() => { this.adopt(host) }), 'locale: settings scope adoption')
-      this.adopt(host)
+    if (syncedPreference !== undefined) {
+      ctx.effect(
+        () => syncedPreference.subscribe(() => { this.adopt(syncedPreference.get()) }),
+        'locale: synced preference adoption',
+      )
     }
   }
 
@@ -258,7 +271,7 @@ export class LocaleRuntime {
     if (match === undefined) throw new Error(`locale "${id}" is not registered`)
     this.preference = match.id
     if (this.snapshot.active !== match.id) this.publish(match.id, true)
-    void this.host?.set(LOCALE_PREFERENCE_FIELD, match.id)
+    void this.writer?.set(LOCALE_PREFERENCE_FIELD, match.id)
   }
 
   /**
@@ -298,14 +311,12 @@ export class LocaleRuntime {
   }
 
   /**
-   * Adopt the scope's accepted durable selection without writing it back; an
-   * absent selection returns to the browser-derived locale.
-   * @param host - the constructor-narrowed scope driving this adoption.
+   * Adopt the Host-synced preference without writing it back; an absent
+   * preference returns to the provisional locale.
+   * @param preference - latest synced Host preference, or undefined when cleared.
    */
-  private adopt(host: ConfigForm<LocaleSettings>): void {
-    const section = host.getSnapshot().value
-    if (section === undefined) return
-    this.preference = section.preference
+  private adopt(preference: LocaleId | undefined): void {
+    this.preference = preference
     const target = this.resolveActive()
     if (this.snapshot.active === target) return
     this.publish(target, true)
@@ -518,7 +529,7 @@ export class LocaleRuntime {
 
 /**
  * The browser's own language wins over {@link FALLBACK_LOCALE}; an explicit
- * Host preference may replace this provisional value after plugin activation.
+ * Host-synced preference replaces this provisional value when available.
  */
 function resolveInitialLocale(locales: readonly LocaleDefinition[], languages?: readonly string[]): LocaleId {
   return detectBrowserLocale(locales, languages) ?? FALLBACK_LOCALE
@@ -562,9 +573,11 @@ export const inject = ['slots', 'remote', 'configForms']
  * register the feature-owned Language preference row into the General
  * section's item slot (a feature owns its settings surface).
  * @param ctx - client cordis context.
+ * @param config - Host-synced locale configuration; omit when no Host face
+ * delivers values, in which case browser detection and the native bootstrap decide.
  * @returns resolves after native language initialization and plugin registration.
  */
-export async function apply(ctx: ClientContext): Promise<void> {
+export async function apply(ctx: ClientContext, config?: SyncedConfig<LocaleConfig>): Promise<void> {
   const bridge = (globalThis as { __DSH_LOCALE__?: LocaleBridge }).__DSH_LOCALE__
   let bootstrap: LocaleBootstrap | undefined
   if (bridge !== undefined) {
@@ -578,8 +591,9 @@ export async function apply(ctx: ClientContext): Promise<void> {
     if (ctx.fiber.uid === null) return
     bootstrap = parseLocaleBootstrap(value)
   }
-  const host = ctx.configForms.get<LocaleSettings>(LOCALE_SETTINGS_NAMESPACE)
-  const locale = new LocaleRuntime(ctx, host, bootstrap)
+  // Writes still ride the settings form; runtime reads use the synced preference.
+  const form = ctx.configForms.get<LocaleSettings>(LOCALE_SETTINGS_NAMESPACE)
+  const locale = new LocaleRuntime(ctx, form, bootstrap, config?.preference)
   for (const [id, label] of [['ja', '日本語'], ['es', 'Español'], ['fr', 'Français'], ['de', 'Deutsch'], ['ru', 'Русский'], ['pt', 'Português']] as const) {
     ctx.effect(() => locale.addLanguage({ id, label, fallback: 'en' }), `locale: ${id} language`)
   }
@@ -607,8 +621,8 @@ export async function apply(ctx: ClientContext): Promise<void> {
   }
   ctx.effect(() => locale.subscribe(sync), 'locale: language row and document synchronization')
   // The served markup declares one language; the resolved locale may differ
-  // (browser detection, or a stored preference adopted after activation), so
-  // state it once at activation rather than waiting for the first change.
+  // (browser detection, or a Host-synced preference delivered with activation),
+  // so state it once at activation rather than waiting for the first change.
   sync()
   const injected = (actions: BoundActions<typeof store>): LanguageRowInjected => {
     bound = actions

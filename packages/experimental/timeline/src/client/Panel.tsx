@@ -1,10 +1,15 @@
 import { useCallback, useId, useLayoutEffect, useRef } from 'react'
 import type { ReactNode } from 'react'
+import type { SyncedConfigRef } from '@deepseek-ai/dsh-client-config/types'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { PropsStore, ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import type { ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
-import type { Config } from '../config.ts'
-import { defaultReportCadence } from '../policy.ts'
+import {
+  DEFAULT_PROGRESS_DECIMALS,
+  DEFAULT_REPORTS_ENABLED,
+  DEFAULT_SEGMENTED_PROGRESS,
+  defaultReportCadence,
+} from '../policy.ts'
+import type { ProgressPrecision } from '../policy.ts'
 import type { IntervalReport, Task, Tree } from '../records.ts'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
@@ -23,7 +28,11 @@ export interface PanelInjected extends TreeTransferActions {
   hooks: {
     clock: ObservableSnapshot<number>
     locale: ObservableSnapshot<{ active: string }>
-    settings: ObservableSnapshot<ConfigFormSnapshot<Config>>
+    progressDecimals: SyncedConfigRef<ProgressPrecision | undefined>
+    segmentedProgress: SyncedConfigRef<boolean | undefined>
+    reportsEnabled: SyncedConfigRef<boolean | undefined>
+    intervalMs: SyncedConfigRef<number | undefined>
+    rollupFactors: SyncedConfigRef<number[] | undefined>
     selection: ObservableSnapshot<SessionId | null>
   }
   requestTask: (request: TaskRequest) => Promise<void>
@@ -44,7 +53,11 @@ export function Panel({
   actions,
   useClock,
   useLocale,
-  useSettings,
+  useProgressDecimals,
+  useSegmentedProgress,
+  useReportsEnabled,
+  useIntervalMs,
+  useRollupFactors,
   t,
   useSession,
   requestTask,
@@ -61,7 +74,12 @@ export function Panel({
   const container = useRef<HTMLDivElement>(null)
   const restore = useRef<{ scrollTop: number; target: DetailTarget | null } | null>(null)
   const view = useProjection('timeline')
-  const settings = useSettings(value => value.value)
+  const progressDecimals = useProgressDecimals(value => value ?? DEFAULT_PROGRESS_DECIMALS)
+  const segmentedProgress = useSegmentedProgress(value => value ?? DEFAULT_SEGMENTED_PROGRESS)
+  const reportsEnabled = useReportsEnabled(value => value ?? DEFAULT_REPORTS_ENABLED)
+  const intervalMs = useIntervalMs(value => value ?? defaultReportCadence.intervalMs)
+  const rollupFactors = useRollupFactors(value => value ?? defaultReportCadence.rollupFactors)
+  const cadence = { intervalMs, rollupFactors }
   const state = useStore(value => value)
   const now = useClock(value => value)
   const playback = { annotations: view?.annotations ?? [], trees: view?.trees ?? [], now }
@@ -199,7 +217,7 @@ export function Panel({
               locale={locale}
               view={view}
               target={page.target}
-              decimals={settings?.progressDecimals ?? 2}
+              decimals={progressDecimals}
               back={closePage}
               open={open}
               requestTask={requestTask}
@@ -219,8 +237,8 @@ export function Panel({
               view={view}
               state={state}
               now={now}
-              decimals={settings?.progressDecimals ?? 2}
-              segmented={settings?.segmentedProgress ?? true}
+              decimals={progressDecimals}
+              segmented={segmentedProgress}
               update={actions.update}
               toggle={actions.toggle}
               openTask={openTask}
@@ -234,7 +252,7 @@ export function Panel({
           )}
           {page === undefined && state.tab !== 'tasks' && (
             <>
-              {settings?.reportsEnabled === false ? (
+              {!reportsEnabled ? (
                 <p className="timeline-notice" role="status">
                   {t('reportsDisabled')}
                 </p>
@@ -246,7 +264,7 @@ export function Panel({
               ) : null}
               <Schedule
                 locale={locale}
-                cadence={settings ?? defaultReportCadence}
+                cadence={cadence}
                 view={view}
                 state={state}
                 now={now}

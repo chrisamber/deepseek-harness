@@ -10,19 +10,22 @@ import {
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client'
+import type { SyncedConfigRef } from '@deepseek-ai/dsh-client-config/types'
 import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import type { ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
 import { z } from 'zod'
-import type { Config } from '../config.ts'
 import { taskReceiptSchema } from '../records.ts'
 import type { Task, Tree } from '../records.ts'
-import { MINUTE_MS } from '../policy.ts'
+import { DEFAULT_PROGRESS_DECIMALS, MINUTE_MS } from '../policy.ts'
+import type { ProgressPrecision } from '../policy.ts'
 import { formatProgress } from './Progress.tsx'
 import { TimelineIcon } from './TimelineIcon.tsx'
 
 export interface TaskCardInjected {
-  hooks: { locale: ObservableSnapshot<{ active: string }>; settings: ObservableSnapshot<ConfigFormSnapshot<Config>> }
+  hooks: {
+    locale: ObservableSnapshot<{ active: string }>
+    progressDecimals: SyncedConfigRef<ProgressPrecision | undefined>
+  }
   openTask: (tree: Tree['id'], task?: Task['id']) => void
 }
 type TaskCardProps = ToolCallViewProps & PropsLocale<'timeline'> & InjectFace<TaskCardInjected>
@@ -33,7 +36,7 @@ export function TaskCard({
   phase,
   block,
   useDisclosure,
-  useSettings,
+  useProgressDecimals,
   useLocale,
   openTask,
   inspect,
@@ -42,7 +45,7 @@ export function TaskCard({
   const { expanded, toggle } = useDisclosure()
   const descriptionId = useId()
   const locale = useLocale(value => value.active)
-  const decimals = useSettings(value => value.value?.progressDecimals ?? 2)
+  const decimals = useProgressDecimals(value => value ?? DEFAULT_PROGRESS_DECIMALS)
   const receipt = useMemo(() => {
     if (phase !== 'result' || block.isError) return null
     return metadataSchema.safeParse(block.meta).data?.timeline ?? null

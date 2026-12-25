@@ -1,11 +1,27 @@
-/** Host configuration for the account settings client. */
+/** Host configuration and page bootstrap for the account settings client. */
 import type { Context } from '@deepseek-ai/cordis'
+import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-settings'
-import { type ContactConfig, CONTACT_CONFIG_GLOBAL } from './contact-config.ts'
-import { Config } from './config.ts'
+import { type ContactConfig, ContactConfigFields, CONTACT_CONFIG_GLOBAL } from './contact-config.ts'
+import { OnboardingSettingsFields } from './onboarding-settings.ts'
+import type { AccountConfig } from './types.ts'
 
-export { Config }
+/** Public contact options and live device-local onboarding progress; the browser receives volatile fields through its synced Config. */
+export type Config = AccountConfig
+
+/** Validated deployment options and live onboarding progress. */
+export const Config = z.object({
+  contactFormUrl: ContactConfigFields.contactFormUrl,
+  contactSource: ContactConfigFields.contactSource,
+  version: OnboardingSettingsFields.version.volatile(),
+  step: OnboardingSettingsFields.step.volatile(),
+  purpose: OnboardingSettingsFields.purpose.volatile(),
+  process: OnboardingSettingsFields.process.volatile(),
+  completion: OnboardingSettingsFields.completion.volatile(),
+  usage: OnboardingSettingsFields.usage.volatile(),
+  developerTools: OnboardingSettingsFields.developerTools.volatile(),
+})
 
 /**
  * Publish public questionnaire options before browser plugins activate.

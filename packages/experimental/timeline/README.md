@@ -78,6 +78,8 @@ Edit **Task writing guidance** for task titles and details, **Instructions for a
 
 Timeline writes task and report changes to the Session log. The Session projection restores the plan, reports, and discussions when you reopen it. The agent that owns the plan records updates from delegated workers. The report scheduler adapts ideas from [dsh-progress-check](https://github.com/kermanx/dsh-progress-check), under the MIT license.
 
+Display, report cadence, report generation, and sidebar auto-open settings are top-level volatile fields of the Host `Config`, synced to the browser through [Client Modules synced plugin configuration](../../client/modules/README.md#synced-plugin-configuration). A change from the Host or the Settings page updates the task card, progress strip, task tree, report timeline, and first-tree auto-open without a page reload. Components use the schema defaults until a synced value arrives; auto-open waits without opening the sidebar until one arrives. The Settings page continues to read and write the Host configuration form.
+
 The [Connection service](../../client/connection/README.md#browser-authentication-and-request-trust) mounts the Timeline RPC channel when the Web server is available. Timeline accepts edits and browser language updates from an authenticated owner.
 
 </details>

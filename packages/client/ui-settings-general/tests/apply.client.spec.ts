@@ -12,6 +12,7 @@ import type { SettingsNamespaceView } from '@deepseek-ai/dsh-settings/types'
 import { createClientTest, type TestClient, webApp } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
 import { graphFromRoster } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/roster.ts'
 import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { SyncedConfigValues } from '@deepseek-ai/dsh-client-config/types'
 import { LOCALE_SETTINGS_NAMESPACE, LocaleSettingsSchema } from '@deepseek-ai/dsh-client-locale/src/locale-settings.ts'
 import { inject } from '../src/client/index.ts'
 import type { DeveloperToolsRowInjected } from '../src/client/DeveloperToolsRow.tsx'
@@ -26,6 +27,8 @@ import type { SettingsDocumentActionInjected } from '../src/client/SettingsDocum
 
 const SELF = '@deepseek-ai/dsh-client-ui-settings-general'
 const SIDEBAR = '@deepseek-ai/dsh-client-ui-sidebar'
+const UI_SETTINGS = '@deepseek-ai/dsh-client-ui-settings'
+const LOCALE_PACKAGE = '@deepseek-ai/dsh-client-locale'
 const it = createClientTest({ roster: webApp })
 /** The whole roster's first boot pays the cold module transform of every plugin package. */
 const COLD_BOOT_TIMEOUT_MS = 60_000
@@ -58,8 +61,10 @@ async function client(mock: RemoteMock, start: () => Promise<TestClient>, hasDoc
   const settings = mock.remote.settings
   settings.describe.mockResolvedValue(ok({ writable: true, hasDocument, namespaces: [localeView('zh')] }))
   const c = await start()
-  // The locale adopts the Host preference once the describe mirror holds the document.
+  // The locale preference arrives through its Host-synced Config row; the
+  // describe mirror still holds the Host document for settings surfaces.
   await c.ctx.configForms.describe().ensure()
+  await syncLocale(c, 'zh')
   return { c, settings }
 }
 
@@ -86,6 +91,53 @@ function actionInjectedOf(c: TestClient): SettingsDocumentActionInjected {
   return (entry.inject as unknown as () => SettingsDocumentActionInjected)()
 }
 
+type RosterGraph = ReturnType<typeof graphFromRoster>
+
+/** Host-delivered row Config values per client, as the Host graph carries every configured row. */
+const deliveredConfigs = new WeakMap<TestClient, Map<string, SyncedConfigValues>>()
+
+/**
+ * Re-send the roster graph with changed row Config values, preserving values
+ * delivered earlier; `undefined` clears a row's Config.
+ * @param c - booted client whose module graph receives the update.
+ * @param changes - row Config values to set or clear.
+ * @param release - optional Host release to carry on the graph.
+ */
+async function syncConfigs(
+  c: TestClient,
+  changes: Readonly<Record<string, SyncedConfigValues | undefined>>,
+  release?: RosterGraph['release'],
+): Promise<void> {
+  let configs = deliveredConfigs.get(c)
+  if (configs === undefined) {
+    configs = new Map()
+    deliveredConfigs.set(c, configs)
+  }
+  for (const [id, values] of Object.entries(changes)) {
+    if (values === undefined) configs.delete(id)
+    else configs.set(id, values)
+  }
+  const graph = graphFromRoster(webApp.rows)
+  await c.ctx.modules.entries.sync({
+    ...graph,
+    ...(release === undefined ? {} : { release }),
+    entries: graph.entries.map((entry) => {
+      const config = configs.get(entry.id)
+      return config === undefined ? entry : { ...entry, config }
+    }),
+  })
+}
+
+/** Deliver the locale package's Host-synced preference through its Config row. */
+function syncLocale(c: TestClient, preference: string | undefined): Promise<void> {
+  return syncConfigs(c, { [LOCALE_PACKAGE]: preference === undefined ? undefined : { preference } })
+}
+
+/** Re-send the roster graph with the ui-settings row's synced Host Config values, if any. */
+function syncDeveloperTools(c: TestClient, config?: SyncedConfigValues): Promise<void> {
+  return syncConfigs(c, { [UI_SETTINGS]: config })
+}
+
 function expectSeated(c: TestClient): void {
   for (const [name, component] of SEATS) {
     expect(ownEntries(c, name).map(entry => entry.component)).toEqual([component])
@@ -99,7 +151,7 @@ function setPageUrl(url: string): void {
 
 describe('ui-settings-general apply', () => {
   it('declares the services it uses', () => {
-    expect(inject).toEqual(['slots', 'locale', 'connection', 'remote', 'remote.settings', 'configForms', 'shortcuts', 'modules', 'remoteAccess'])
+    expect(inject).toEqual(['slots', 'locale', 'connection', 'remote', 'remote.settings', 'configForms', 'shortcuts', 'modules', 'config', 'remoteAccess'])
   })
 
   it('fills the five seats of the shell it declares, with the locale-following General label', async ({ mock, start }) => {
@@ -119,7 +171,6 @@ describe('ui-settings-general apply', () => {
     expect(updatesRows[0]!.inject!().unlock).toBeUndefined()
     expect(c.ctx.slots.entries('settings.onboarding').filter(row => row.locale === NS)).toEqual([])
     const developer = developerToolsRowOf(c)
-    expect(developer.hooks.developerTools).toBe(c.ctx.configForms.developerTools.enabled)
     expect(developer.hooks.developerTools.getSnapshot()).toBe(false)
     const setEnabled = vi.spyOn(c.ctx.configForms.developerTools, 'setEnabled').mockResolvedValue(undefined)
     await developer.setEnabled(true)
@@ -133,60 +184,78 @@ describe('ui-settings-general apply', () => {
     }
   }, COLD_BOOT_TIMEOUT_MS)
 
-  it('reports a Coding Tools toggle only when a known value changes to the requested one', async ({ mock, start }) => {
+  it('reports a Coding Tools toggle only when a known value changes to the requested accepted write', async ({ mock, start }) => {
     const { c } = await client(mock, start)
     const track = vi.spyOn(c.ctx.productAnalytics, 'track')
-    const form = c.ctx.configForms.get<{ enabled: boolean }>('ui-settings')
-    const snapshot = form.getSnapshot()
-    let value: { enabled: boolean } | undefined = { enabled: false }
-    let accepted = true
     let now = 100
-    const reads = vi.spyOn(form, 'getSnapshot').mockImplementation(() => ({ ...snapshot, value }))
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
-    const write = vi.spyOn(c.ctx.configForms.developerTools, 'setEnabled').mockImplementation(async (enabled) => {
-      now += 50
-      if (accepted) value = { enabled }
-    })
+    const write = vi.spyOn(c.ctx.configForms.developerTools, 'setEnabled').mockImplementation(async () => { now += 50 })
     onTestFinished(() => {
-      reads.mockRestore()
       clock.mockRestore()
       write.mockRestore()
     })
     const row = developerToolsRowOf(c)
 
+    // Without a known previous value the change cannot be attributed.
+    await row.setEnabled(true)
+    expect(track).not.toHaveBeenCalled()
+
+    await syncDeveloperTools(c, { enabled: false })
     // The event carries the click time, before the write settles.
+    now = 100
     await row.setEnabled(true)
     expect(track).toHaveBeenCalledExactlyOnceWith('code_work_view_toggle', { is_enabled: true }, 100)
 
     // Requesting the current value writes but changes nothing.
-    await row.setEnabled(true)
-    expect(write).toHaveBeenCalledTimes(2)
-    expect(track).toHaveBeenCalledOnce()
-
-    // A write that settles without the requested value is not a toggle.
-    accepted = false
     await row.setEnabled(false)
-    expect(value).toEqual({ enabled: true })
+    expect(write).toHaveBeenCalledTimes(3)
     expect(track).toHaveBeenCalledOnce()
 
     // A rejected write reports its failure and no toggle.
-    accepted = true
     write.mockRejectedValueOnce(new Error('not accepted'))
-    await expect(row.setEnabled(false)).rejects.toThrow('not accepted')
+    await expect(row.setEnabled(true)).rejects.toThrow('not accepted')
     expect(track).toHaveBeenCalledOnce()
 
     // Without a known previous value the change cannot be attributed.
-    value = undefined
-    await row.setEnabled(false)
-    expect(value).toEqual({ enabled: false })
+    await syncDeveloperTools(c)
+    await row.setEnabled(true)
     expect(track).toHaveBeenCalledOnce()
 
-    value = { enabled: true }
+    // A changed known value reports after the accepted write, before the synced value returns.
+    await syncDeveloperTools(c, { enabled: true })
     now = 300
     await row.setEnabled(false)
     expect(track).toHaveBeenCalledTimes(2)
     expect(track).toHaveBeenLastCalledWith('code_work_view_toggle', { is_enabled: false }, 300)
-  })
+  }, COLD_BOOT_TIMEOUT_MS)
+
+  it('follows the live ui-settings synced value and treats an absent value as disabled', async ({ mock, start }) => {
+    const { c } = await client(mock, start)
+    const enabled = developerToolsRowOf(c).hooks.developerTools
+    expect(developerToolsRowOf(c).hooks.developerTools).toBe(enabled)
+    expect(enabled.getSnapshot()).toBe(false)
+    const listener = vi.fn()
+    const off = enabled.subscribe(listener)
+    onTestFinished(off)
+
+    await syncDeveloperTools(c, { enabled: true })
+    expect(enabled.getSnapshot()).toBe(true)
+    expect(listener).toHaveBeenCalledOnce()
+
+    // A graph publish without a value change does not notify.
+    await syncDeveloperTools(c, { enabled: true })
+    expect(enabled.getSnapshot()).toBe(true)
+    expect(listener).toHaveBeenCalledOnce()
+
+    await syncDeveloperTools(c, {})
+    expect(enabled.getSnapshot()).toBe(false)
+    expect(listener).toHaveBeenCalledTimes(2)
+
+    off()
+    await syncDeveloperTools(c, { enabled: true })
+    expect(enabled.getSnapshot()).toBe(true)
+    expect(listener).toHaveBeenCalledTimes(2)
+  }, COLD_BOOT_TIMEOUT_MS)
 
   it('registers all eight settings dictionaries and frees the seats when its row unloads', async ({ mock, start }) => {
     const { c, settings } = await client(mock, start)
@@ -341,6 +410,7 @@ describe('ui-settings-general apply', () => {
     c.mock.streams.push('$events', {
       type: 'emit', event: 'settings/document-updated', args: [LOCALE_SETTINGS_NAMESPACE, 1],
     })
+    await syncLocale(c, 'en')
     await vi.waitFor(() => {
       expect(c.ctx.locale.getSnapshot().active).toBe('en')
       expect(generalLabel(c)).toBe('General')
@@ -350,6 +420,7 @@ describe('ui-settings-general apply', () => {
     }))
     c.connection.reconnect()
     await c.mock.streams.opened('$events', 2)
+    await syncLocale(c, 'zh')
     await vi.waitFor(() => {
       expect(c.ctx.locale.getSnapshot().active).toBe('zh')
       expect(generalLabel(c)).toBe('通用设置')
@@ -415,7 +486,7 @@ describe('ui-settings-general apply', () => {
     expect(injected.hooks.releaseChange).toBe(c.ctx.modules.entries.releaseChange)
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const release = { version: '2.0.0' }
-    await c.ctx.modules.entries.sync({ ...graphFromRoster(webApp.rows), release })
+    await syncConfigs(c, {}, release)
     expect(injected.hooks.releaseChange.getSnapshot()).toEqual({ page: undefined, previous: undefined, host: release })
     expect(warn).toHaveBeenCalledOnce()
     injected.dismissRelease()

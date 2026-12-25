@@ -4,11 +4,12 @@ import { Button, IconLayersOutlineRegular, IconSettingsOutlineRegular, IconWarni
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
-import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { CuaApplicationGrant, CuaSystemPermissionState } from '../access-types.ts'
 import type { PermissionFace, PermissionView } from './controller.ts'
+import type { CuaInputPreference } from './input-preference.ts'
 import type { CuaPermissionLocaleKey, NS } from './locales.ts'
 import css from './PermissionPanel.module.css'
+export type { CuaPreferences } from './input-preference.ts'
 
 /** Renderer-bound permission observation and localized controls. */
 export type PermissionProps = InjectFace<PermissionFace> & PropsLocale<typeof NS>
@@ -16,17 +17,9 @@ export type PermissionProps = InjectFace<PermissionFace> & PropsLocale<typeof NS
 /** Navigation and dismissal for the permissions required on first use. */
 export type PermissionSetupProps = PermissionProps & { onDismiss: () => void; onOpenDetails: () => void }
 
-/** Fields of the ui-cua profile entry that the permission page edits. */
-export interface CuaPreferences {
-  enabled: boolean
-  blockSystemInput: boolean
-  blockPreview: boolean
-  blockAnimations: boolean
-}
-
 /** The permission page lets the user toggle live previews, operation animations, and system input requests. */
 export type PermissionPanelProps = PermissionProps & InjectFace<{
-  hooks: { cuaInputPreference: ConfigForm<CuaPreferences> }
+  hooks: { cuaInputPreference: CuaInputPreference }
   /** Whether this Client runs in the Desktop application, the only place live previews are cast. */
   desktopApp: boolean
   setSystemInputBlocked: (blocked: boolean) => Promise<boolean>

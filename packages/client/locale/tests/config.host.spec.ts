@@ -9,6 +9,12 @@ import {
 
 
 describe('locale host', () => {
+  it('declares preference as a volatile field whose absence reads undefined', () => {
+    expect(Config({}).preference.get()).toBeUndefined()
+    expect(Config({ preference: 'en' }).preference.get()).toBe('en')
+    expect(() => Config({ preference: 'bad locale' })).toThrow()
+  })
+
   it('registers an open locale preference with the Host settings lifecycle', async () => {
     const ctx = new Context()
     const configuration = await liveConfig(ctx, { Config, apply })

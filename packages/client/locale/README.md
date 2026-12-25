@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Use `dsh-client-locale` to switch the web GUI between the shipped English, Chinese, Japanese, Spanish, French, German, Russian, and Brazilian Portuguese (`pt`, including `pt-PT` browser requests) locales or languages added by client plugins. User selections take effect immediately; every authenticated browser persists them as `locale.preference` in `$DSH_HOME/cordis.patch.yml` through the Host settings service. New browsers use the first supported language requested by the browser until the Host read delivers a stored preference. Plugin authors add typed namespace dictionaries and translate through the public locale API; slot-rendered copy updates without a reload.
+Use `dsh-client-locale` to switch the web GUI between the shipped English, Chinese, Japanese, Spanish, French, German, Russian, and Brazilian Portuguese (`pt`, including `pt-PT` browser requests) locales or languages added by client plugins. User selections take effect immediately; every authenticated browser persists them as `locale.preference` in `$DSH_HOME/cordis.patch.yml` through the Host settings service, and the Host's synced volatile field updates open pages without a reload. New browsers use the first supported language the browser requests until the Host-synced preference arrives. Plugin authors add typed namespace dictionaries and translate through the public locale API; slot-rendered copy updates without a reload.
 
 ## Table of Contents
 
@@ -31,9 +31,9 @@ Use it wherever the web GUI needs a language switch or translated copy: the ship
 
 The Language row uses a smaller label gutter in narrow browser settings; Windows and macOS desktop windows retain the standard spacing.
 
-Open Settings → General and select a registered language. The active locale is applied immediately: the UI copy switches, `<html lang>` points at the external id or built-in document tag, and the choice is written to the durable settings section. A browser without an explicit Host preference selects the first registered language that matches `navigator` by full tag and then primary subtag, falling back to English. A stored external locale waits for its definition to register instead of becoming active while unavailable.
+Open Settings → General and select a registered language. The active locale is applied immediately: the UI copy switches, `<html lang>` points at the external id or built-in document tag, and the choice is written to the durable settings section. The Host `Config` declares `preference` as a volatile field, synced to the browser through [Client Modules](../modules/README.md#synced-plugin-configuration); a change made on the Host reaches open pages without a reload, and clearing the preference returns to automatic selection. A browser without an explicit Host preference selects the first registered language that matches `navigator` by full tag and then primary subtag, falling back to English. A stored external locale waits for its definition to register instead of becoming active while unavailable.
 
-Native shells may provide `__DSH_LOCALE__` with an asynchronous `read()` and an `onChange(locale)` callback. Initialization supplies the current Host preference and ordered OS languages before the Client mounts. Automatic selection stays provisional; only Settings selections write `locale.preference`. A fresh read on each page load prevents a stale preload preference after reload. Ordinary browsers keep navigator-based detection and their existing settings-scope policy.
+Native shells may provide `__DSH_LOCALE__` with an asynchronous `read()` and an `onChange(locale)` callback. Initialization supplies the current Host preference and ordered OS languages before the Client mounts. Automatic selection stays provisional, and reading native initialization never writes `locale.preference`. Once the Host-synced preference arrives it supersedes the bootstrap preference; while no Host preference exists, the bootstrap preference stands in, and clearing a Host preference returns to automatic selection using the ordered OS languages. A fresh read on each page load prevents a stale preload preference after reload. Ordinary browsers keep navigator-based detection.
 
 ### Registering a dictionary
 
@@ -69,7 +69,7 @@ An external id is a non-empty ASCII BCP 47-style tag. Its fallback must already 
 
 ### What the Host half does
 
-Every authenticated browser persists the preference through the Host settings service under the shared [settings scope policy](../ui-settings/README.md).
+Every authenticated browser persists the preference through the Host settings service under the shared [settings scope policy](../ui-settings/README.md). The Host `Config` declares `preference` as a top-level volatile field; Client Modules projects that field to the Client face as a `SyncedConfig`, and the Client face exports no `Config` schema. The plugin disables its generated Settings page (`settings.configure({ auto: false })`) because the Language row owns that surface.
 
 -----
 
@@ -83,11 +83,11 @@ This section explains how the locale service is built; observable behavior is co
 
 ### Design concept
 
-One `LocaleRuntime` owns the preference and the dictionary registry, and is itself the slot system's `LocaleFace`: `getSnapshot`/`subscribe` back the framework-injected `t` seat through `ctx.slots.installLocale`. The immutable snapshot carries the active locale, the selectable locales, and a monotonic revision; dictionary registration and locale switches both advance the revision, but only a switch emits the `locale/change` event. Product-authored Client UI text must enter through these typed dictionaries or an already-localized primitive prop; [`verify-client-ui-i18n`](../../../scripts/verify-client-ui-i18n.ts) enforces that source ownership.
+One `LocaleRuntime` owns the preference and the dictionary registry, and is itself the slot system's `LocaleFace`: `getSnapshot`/`subscribe` back the framework-injected `t` seat through `ctx.slots.installLocale`. It adopts the Host-synced `preference` at construction, follows live updates through a plugin-owned subscription, and writes explicit selections through the settings form. The immutable snapshot carries the active locale, the selectable locales, and a monotonic revision; dictionary registration and locale switches both advance the revision, but only a switch emits the `locale/change` event. Product-authored Client UI text must enter through these typed dictionaries or an already-localized primitive prop; [`verify-client-ui-i18n`](../../../scripts/verify-client-ui-i18n.ts) enforces that source ownership.
 
 ### Preference resolution
 
-The provisional locale comes from the browser (`navigator.languages` matched by full tag and then primary subtag, English as the fallback), standing in until the Host settings scope delivers its stored preference. The Host read runs after plugin activation so an unavailable settings scope cannot block the page, and the result replaces the provisional value live. A stored external locale waits for its definition to register. `setLocale` is the only write entry; it persists even when the id already matches the active locale, because the active value may be provisional and must survive a different browser sharing the same home.
+The provisional locale comes from the browser (`navigator.languages` matched by full tag and then primary subtag, English as the fallback) or from ordered OS languages supplied by native initialization; it stands in while no explicit preference applies. The Host-synced `preference` is read at activation and followed live through its subscription: an activation with a synced value takes it, an activation without one falls back to a native bootstrap preference when present, and each subscribed update adopts the latest value, including clearing back to the provisional locale. A stored external locale waits for its definition to register. `setLocale` is the only write entry; it persists through the durable settings form even when the id already matches the active locale, because the active value may be provisional and must survive a different browser sharing the same home.
 
 ### Dictionary lookup
 
@@ -99,8 +99,9 @@ The typed object form requires complete dictionaries for both baseline locales. 
 
 | File | Role |
 |---|---|
-| [`src/client/index.ts`](src/client/index.ts) | `LocaleRuntime`, dictionary registry, Language row registration, `locale/change` event |
-| [`src/index.ts`](src/index.ts) | Node half: registers the `locale` settings namespace |
+| [`src/client/index.ts`](src/client/index.ts) | `LocaleRuntime`, synced preference adoption, dictionary registry, Language row registration, `locale/change` event |
+| [`src/index.ts`](src/index.ts) | Node half: declares the volatile Host `Config` (`preference`) and disables the generated Settings page |
+| [`src/types.ts`](src/types.ts) | Shared `LocaleConfig` type for the Host and Client faces |
 | [`src/locale-settings.ts`](src/locale-settings.ts) | The durable schema for `locale.preference` |
 | [`src/locales/`](src/locales/) | The shipped language dictionaries |
 
@@ -111,9 +112,10 @@ The typed object form requires complete dictionaries for both baseline locales. 
 <a id="further-exploration"></a>
 ## Further Exploration
 
-Read these when the locale contract is not enough: the slot face it implements, the settings service that stores the preference, and the browser group it belongs to.
+Read these when the locale contract is not enough: the slot face it implements, the synchronized configuration projection that delivers the Host preference, the settings service that stores it, and the browser group it belongs to.
 
 - [Client slot system](../ui-slots/README.md) — the slot model and the `LocaleFace` seat this package implements.
+- [Client Modules](../modules/README.md#synced-plugin-configuration) — synchronized plugin configuration and the Host-to-browser projection that carries `locale.preference`.
 - [Settings group map](../../settings/README.md) — the settings service that stores the preference.
 - [Client group map](../README.md) — the browser half this package belongs to.
 

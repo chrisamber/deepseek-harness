@@ -1,6 +1,6 @@
 /** Host access to machine translation of displayed reasoning. */
 import { addAbortListener } from 'node:events'
-import { Context, type Volatile } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-settings'
@@ -8,15 +8,10 @@ import type {} from '@deepseek-ai/dsh-api-session-controller'
 import { TranslationError } from '@deepseek-ai/dsh-experimental-translator'
 import type { TranslationRequest, TranslationSpec } from '@deepseek-ai/dsh-experimental-translator/types'
 import { LANGUAGE_PREFERENCE_PATTERN, PROVIDER_PREFERENCES } from './preferences.ts'
-import type { CotTranslationPreferences, CotTranslationSnapshot } from './types.ts'
+import type { CotTranslationConfig, CotTranslationSnapshot } from './types.ts'
 
 /** Live preferences presented on the bundle's Plugins page. */
-export interface Config {
-  /** Explicit translation provider, defaulting to Bing. */
-  provider: Volatile<CotTranslationPreferences['provider']>
-  /** Target language code; auto follows the browser UI locale. */
-  targetLanguage: Volatile<string>
-}
+export type Config = CotTranslationConfig
 
 declare module '@deepseek-ai/cordis' {
   interface Context {

@@ -3,10 +3,11 @@
  * `<html lang>` tracks the active locale.
  *
  * The served markup declares one language, but the resolved locale may differ
- * (browser detection, or a stored Host preference adopted after activation),
- * and it changes again whenever the user switches. Assistive technology and
- * browser features read this attribute, so a stale value misreports the
- * document language rather than merely looking untidy.
+ * (browser detection, or a Host-synced preference delivered with activation),
+ * and it changes again whenever the user switches or the Host preference
+ * updates live. Assistive technology and browser features read this attribute,
+ * so a stale value misreports the document language rather than merely looking
+ * untidy.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -16,13 +17,15 @@ import { TestRemote } from '@deepseek-ai/dsh-client-test-runtime'
 import { apply, inject } from '@deepseek-ai/dsh-client-locale/client'
 import type { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { LOCALE_SETTINGS_NAMESPACE, LocaleSettingsSchema } from '../src/locale-settings.ts'
+import { syncedLocalePreference } from './synced-preference.ts'
 
-/** Boot the plugin over a stub Host settings document. */
+/** Boot the plugin over a stub Host settings document and synced preference. */
 async function bench(preference?: string) {
   const ctx = new Context()
   await ctx.plugin(SlotRegistry).await()
   let stored = preference
   let revision = 0
+  const synced = syncedLocalePreference(preference)
   const namespace = () => ({
     ns: LOCALE_SETTINGS_NAMESPACE,
     schema: LocaleSettingsSchema.toJSON(),
@@ -37,14 +40,15 @@ async function bench(preference?: string) {
   }))
   const mutate = vi.fn(async (_ns: string, ops: { value: string }[]) => {
     stored = ops[0]!.value
+    synced.set(stored)
     revision += 1
     return { ok: true as const, value: namespace() }
   })
   // The settings transport and the forwarded-event port the plugin injects.
   new TestRemote(ctx, { settings: { describe: describeRpc, mutate } })
   await ctx.plugin({ inject: [...settingsInject], apply: settingsApply }).await()
-  await ctx.plugin({ inject: [...inject], apply }).await()
-  return { ctx, locale: ctx.get('locale') as LocaleRuntime }
+  await ctx.plugin({ inject: [...inject], apply }, synced.config).await()
+  return { ctx, locale: ctx.get('locale') as LocaleRuntime, synced }
 }
 
 const langOf = (): string => document.documentElement.lang
@@ -89,6 +93,15 @@ describe('document language', () => {
     const { locale } = await bench('en')
     await vi.waitFor(() => { expect(locale.getLocale().active).toBe('en') })
     await vi.waitFor(() => { expect(langOf()).toBe('en') })
+  })
+
+  it('updates the document language when the Host-synced preference changes live', async () => {
+    const { synced } = await bench()
+    expect(langOf()).toBe('zh-CN')
+    synced.set('en')
+    expect(langOf()).toBe('en')
+    synced.set(undefined)
+    expect(langOf()).toBe('zh-CN')
   })
 
   it('uses an external locale definition for the document language', async () => {

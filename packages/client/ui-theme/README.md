@@ -101,7 +101,7 @@ The `--dsw-alias-turn-trigger-*` tokens provide separate resting and hover backg
 
 ### Preference persistence
 
-The service provides itself immediately with the schema defaults, then loads the `ui-theme` namespace and writes each accepted theme, font-size, or font-family change through the Host settings API. Pushed settings changes and reconnects refetch the namespace. While its own writes are pending, the service ignores refetched sections, so an echo of an earlier write cannot revert a later change; it adopts the durable section once the writes settle. The persistence boundary is owned by the [Host-backed preferences reference](../ui-settings/README.md).
+The service starts from the Host boot injection, or schema defaults when none was written, and follows the top-level volatile fields of the Host `Config` through [Client Modules](../modules/README.md#synced-plugin-configuration). A Host change to the preference, a font size, or a font family takes effect without a page reload. Until any synced field has a value, the service keeps its boot values; once a field arrives, absent fields use their Host schema defaults. Each accepted change writes through the Host settings API to the `ui-theme` namespace. While its own writes are pending, the service defers synced updates, so an echo of an earlier write cannot revert a later change; once the writes settle it adopts the latest synced values, and a refused write rolls back to the durable values. The persistence write path is owned by the [Host-backed preferences reference](../ui-settings/README.md).
 
 </details>
 

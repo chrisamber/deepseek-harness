@@ -1,14 +1,16 @@
 /** The optional namespace and both UI contributions leave with the plugin. */
 import assert from 'node:assert/strict'
 import { Context, Service } from '@deepseek-ai/cordis'
+import type { SyncedConfig } from '@deepseek-ai/dsh-client-config/types'
+import type { TranslationProvider } from '@deepseek-ai/dsh-experimental-translator/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { expect, it, vi } from 'vitest'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { InjectParams, StoredEntry } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
-import { stubConfigForm } from '@deepseek-ai/dsh-client-test-runtime'
+import { stubConfigForm, syncedConfig } from '@deepseek-ai/dsh-client-test-runtime'
 import { RemoteError, type RemoteResult, type TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
-import type { CotTranslationPreferences, CotTranslationSnapshot } from '../src/preferences.ts'
+import type { CotTranslationConfig, CotTranslationPreferences, CotTranslationSnapshot } from '../src/types.ts'
 import type { TranslationBodyInjected } from '../src/client/TranslationBody.tsx'
 import type { TranslationFormInjected } from '../src/client/preferences-form.ts'
 import { inject, mountTranslation } from '../src/client/mount.ts'
@@ -17,10 +19,66 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 const contribution: TypertRemoteContribution = { package: '@deepseek-ai/dsh-experimental-client-ui-cot-translation', descriptors: [] }
 const sourceSessionId = brandString<SessionId>('reasoning-source')
 
-async function fixture(failure = false, preferences: CotTranslationPreferences = { provider: 'bing', targetLanguage: 'auto' }) {
+interface SyncedValues {
+  provider?: TranslationProvider
+  targetLanguage?: string
+}
+
+/** Mutable SyncedConfig for specs; each field follows the production read/subscribe contract. */
+function liveSyncedConfig(initial: SyncedValues) {
+  const values: SyncedValues = { ...initial }
+  const listeners = { provider: new Set<() => void>(), targetLanguage: new Set<() => void>() }
+  const config: SyncedConfig<CotTranslationConfig> = {
+    provider: {
+      get: () => values.provider,
+      getSnapshot: () => values.provider,
+      subscribe: (listener) => {
+        listeners.provider.add(listener)
+        return () => { listeners.provider.delete(listener) }
+      },
+    },
+    targetLanguage: {
+      get: () => values.targetLanguage,
+      getSnapshot: () => values.targetLanguage,
+      subscribe: (listener) => {
+        listeners.targetLanguage.add(listener)
+        return () => { listeners.targetLanguage.delete(listener) }
+      },
+    },
+  }
+  const update = (next: SyncedValues): void => {
+    if (next.provider !== undefined && values.provider !== next.provider) {
+      values.provider = next.provider
+      for (const listener of [...listeners.provider]) listener()
+    }
+    if (next.targetLanguage !== undefined && values.targetLanguage !== next.targetLanguage) {
+      values.targetLanguage = next.targetLanguage
+      for (const listener of [...listeners.targetLanguage]) listener()
+    }
+  }
+  const listenerCount = (): number => listeners.provider.size + listeners.targetLanguage.size
+  return { config, update, listenerCount }
+}
+
+interface FixtureOptions {
+  failure?: boolean
+  preferences?: CotTranslationPreferences
+  /** Synced Config values; omission keeps every field absent. */
+  synced?: SyncedValues
+  provideConfigForms?: boolean
+}
+
+async function fixture(options: FixtureOptions = {}) {
+  const {
+    failure = false,
+    preferences = { provider: 'bing', targetLanguage: 'auto' },
+    synced = preferences,
+    provideConfigForms = true,
+  } = options
   const ctx = new Context(), unmount = vi.fn(async () => {})
   const listeners = new Map<string, Set<() => void>>()
   let catalog: CotTranslationSnapshot = { maxTextChars: 12, availableProviders: ['bing', 'google'], preferences }
+  const mounted = Promise.withResolvers<undefined>()
   class TestRemote extends Service {
     constructor() { super(ctx, 'remote') }
     $on(event: string, listener: () => void) {
@@ -31,7 +89,7 @@ async function fixture(failure = false, preferences: CotTranslationPreferences =
       group.add(listener)
       return () => { group.delete(listener); if (group.size === 0) listeners.delete(event) }
     }
-    async $mount(value: TypertRemoteContribution) { expect(value).toBe(contribution); return unmount }
+    async $mount(value: TypertRemoteContribution) { expect(value).toBe(contribution); mounted.resolve(undefined); return unmount }
   }
   new TestRemote()
   const limits = vi.fn<(signal: AbortSignal) => Promise<RemoteResult<CotTranslationSnapshot>>>(async () => failure ? { ok: false, error: new RemoteError('cotTranslation/failed', 'limits unavailable', {}) }
@@ -40,13 +98,21 @@ async function fixture(failure = false, preferences: CotTranslationPreferences =
   ctx.provide('remote.cotTranslation', { limits, translate } as never)
   ctx.provide('locale', new LocaleRuntime(ctx))
   const scope = stubConfigForm<CotTranslationPreferences>()
-  ctx.provide('configForms', { get: (name: string) => { expect(name).toBe('cot-translation'); return scope.scope } } as never)
+  const formService = { get: (name: string) => { expect(name).toBe('cot-translation'); return scope.scope } }
+  if (provideConfigForms) ctx.provide('configForms', formService as never)
   await ctx.plugin(SlotRegistry)
   ctx.slots.register({ name: 'root', children: {
     'conversation.chat.reasoning.body': { kind: 'single', scope: 'session' },
     'plugins.bundle.config': { kind: 'keyed', scope: 'root' },
   } } as never, () => null)
-  return { ctx, limits, translate, unmount, scope, listeners,
+  const live = liveSyncedConfig(synced)
+  const plugin = {
+    inject: [...inject],
+    apply: (ctx: Context, config: SyncedConfig<CotTranslationConfig>) => mountTranslation(ctx, contribution, config),
+  }
+  return { ctx, limits, translate, unmount, scope, listeners, plugin, mounted: mounted.promise,
+    config: live.config, updateConfig: live.update, configListenerCount: live.listenerCount,
+    provideFormService: () => { ctx.provide('configForms', formService as never) },
     setCatalog: (value: CotTranslationSnapshot) => { catalog = value },
     invalidate: () => { for (const listener of listeners.get('settings/document-updated') ?? []) listener() },
     emitEvent: (event: string) => { for (const listener of listeners.get(event) ?? []) listener() } }
@@ -68,10 +134,29 @@ function injectReasoning(entry: StoredEntry, sessionId: SessionId): Record<strin
   return inject(sessionId)
 }
 
-it.each(['bing', 'google'] as const)('binds %s requests to each reasoning Session and overrides a supplied source id', async (provider) => {
-  const b = await fixture(false, { provider, targetLanguage: 'ja' })
+it('declares the Remote, slot, locale, and preferences-form services', () => {
+  expect(inject).toEqual(['remote', 'slots', 'locale', 'configForms'])
+})
+
+it('waits for configForms before registering the UI contributions', async () => {
+  const b = await fixture({ provideConfigForms: false })
   try {
-    const dispose = await mountTranslation(b.ctx, contribution)
+    const mounting = mountTranslation(b.ctx, contribution, b.config)
+    await b.mounted
+    await new Promise<void>((resolve) => { setTimeout(resolve, 0) })
+    expect(b.limits).not.toHaveBeenCalled()
+    expect(b.ctx.slots.entries('conversation.chat.reasoning.body')).toHaveLength(0)
+    b.provideFormService()
+    await vi.waitFor(() => { expect(b.ctx.slots.entries('conversation.chat.reasoning.body')).toHaveLength(1) })
+    expect(b.limits).toHaveBeenCalledOnce()
+    await (await mounting)()
+  } finally { await b.ctx.fiber.dispose() }
+})
+
+it.each(['bing', 'google'] as const)('binds %s requests to each reasoning Session and overrides a supplied source id', async (provider) => {
+  const b = await fixture({ preferences: { provider, targetLanguage: 'ja' } })
+  try {
+    const dispose = await mountTranslation(b.ctx, contribution, b.config)
     const entry = b.ctx.slots.entries('conversation.chat.reasoning.body')[0]!
     const first = injectReasoning(entry, sourceSessionId), otherSessionId = brandString<SessionId>('other-reasoning-source')
     const second = injectReasoning(entry, otherSessionId)
@@ -91,7 +176,7 @@ it.each(['bing', 'google'] as const)('binds %s requests to each reasoning Sessio
 it('registers translated reasoning and preferences, adopts accepted choices, and disposes both before the Remote', async () => {
   const b = await fixture()
   try {
-    const fiber = b.ctx.plugin({ inject: [...inject], apply: ctx => mountTranslation(ctx, contribution) })
+    const fiber = b.ctx.plugin(b.plugin, b.config)
     await fiber
     const entry = b.ctx.slots.entries('conversation.chat.reasoning.body')[0]!
     expect(entry.locale).toBe('cotTranslation')
@@ -102,7 +187,7 @@ it('registers translated reasoning and preferences, adopts accepted choices, and
     expect(body.hooks.translationLimit.getSnapshot()).toBe(12)
     expect(body.hooks.preferences.getSnapshot()).toEqual({ provider: 'bing', targetLanguage: 'auto' })
     b.setCatalog({ maxTextChars: 12, availableProviders: ['bing', 'google'], preferences: { provider: 'bing', targetLanguage: 'ja' } })
-    b.scope.publish({ value: { provider: 'bing', targetLanguage: 'ja' } })
+    b.updateConfig({ provider: 'bing', targetLanguage: 'ja' })
     await vi.waitFor(() => { expect(body.hooks.preferences.getSnapshot()).toEqual({ provider: 'bing', targetLanguage: 'ja' }) })
     expect(b.ctx.slots.entries('plugins.bundle.config')[0]?.options).toMatchObject({ key: '@deepseek-ai/dsh-experimental-cot-translation-bundle' })
     expect(b.ctx.slots.entries('plugins.bundle.config')[0]!.inject!()).toHaveProperty('hooks.translationForm')
@@ -114,18 +199,20 @@ it('registers translated reasoning and preferences, adopts accepted choices, and
     expect(b.ctx.slots.entries('conversation.chat.reasoning.body')).toHaveLength(0)
     expect(b.ctx.slots.entries('plugins.bundle.config')).toHaveLength(0)
     expect(b.scope.listenerCount()).toBe(0)
+    expect(b.configListenerCount()).toBe(0)
     expect(b.listeners.size).toBe(0)
     expect(b.unmount).toHaveBeenCalledOnce()
   } finally { await b.ctx.fiber.dispose() }
 })
 
 it.each(['limits', 'registration'])('rolls back the Remote when %s fails', async (kind) => {
-  const b = await fixture(kind === 'limits')
+  const b = await fixture({ failure: kind === 'limits' })
   if (kind === 'registration') vi.spyOn(b.ctx.slots, 'inject').mockImplementationOnce(() => { throw new Error('registration failed') })
   try {
-    await expect(mountTranslation(b.ctx, contribution)).rejects.toThrow()
+    await expect(mountTranslation(b.ctx, contribution, b.config)).rejects.toThrow()
     expect(b.unmount).toHaveBeenCalledOnce()
     expect(b.scope.listenerCount()).toBe(0)
+    expect(b.configListenerCount()).toBe(0)
   } finally { await b.ctx.fiber.dispose() }
 })
 
@@ -135,10 +222,12 @@ it('loads the browser entry through its generated optional Remote contribution',
   try {
     const browser = await import('../src/client/index.ts')
     expect(browser.inject).toEqual(inject)
-    const fiber = b.ctx.plugin({ inject: [...browser.inject], apply: browser.apply })
+    const fiber = b.ctx.plugin({ inject: [...browser.inject], apply: browser.apply },
+      syncedConfig<CotTranslationConfig>({ provider: 'bing', targetLanguage: 'auto' }))
     await fiber
     expect(b.ctx.slots.entries('conversation.chat.reasoning.body')).toHaveLength(1)
     await fiber.dispose()
+    expect(b.scope.listenerCount()).toBe(0)
     expect(b.unmount).toHaveBeenCalledOnce()
   } finally {
     await b.ctx.fiber.dispose()
@@ -149,16 +238,41 @@ it('loads the browser entry through its generated optional Remote contribution',
 
 it('uses Host Google preferences while the settings form is loading', async () => {
   const preferences: CotTranslationPreferences = { provider: 'google', targetLanguage: 'ja' }
-  const b = await fixture(false, preferences)
+  const b = await fixture({ preferences, synced: {} })
   try {
-    const fiber = b.ctx.plugin({ inject: [...inject], apply: ctx => mountTranslation(ctx, contribution) })
+    const fiber = b.ctx.plugin(b.plugin, b.config)
     await fiber
     const body = injectReasoning(b.ctx.slots.entries('conversation.chat.reasoning.body')[0]!, sourceSessionId)
     bodyFace(body)
     expect(body.hooks.preferences.getSnapshot()).toEqual(preferences)
+    expect(b.config.provider.get()).toBeUndefined()
+    expect(b.config.targetLanguage.get()).toBeUndefined()
     expect(b.scope.scope.getSnapshot().value).toBeUndefined()
     await body.translate({ text: 'original', ...body.hooks.preferences.getSnapshot() }, new AbortController().signal)
     expect(b.translate).toHaveBeenCalledWith({ text: 'original', provider: 'google', targetLanguage: 'ja', sessionId: sourceSessionId }, expect.any(AbortSignal))
+  } finally { await b.ctx.fiber.dispose() }
+})
+
+it('follows Host-synced provider and target-language changes without remounting', async () => {
+  const b = await fixture({ synced: {} })
+  try {
+    const dispose = await mountTranslation(b.ctx, contribution, b.config)
+    const body = injectReasoning(b.ctx.slots.entries('conversation.chat.reasoning.body')[0]!, sourceSessionId)
+    bodyFace(body)
+    expect(b.config.provider.get()).toBeUndefined()
+    expect(body.hooks.preferences.getSnapshot()).toEqual({ provider: 'bing', targetLanguage: 'auto' })
+    b.setCatalog({ maxTextChars: 12, availableProviders: ['bing', 'google'], preferences: { provider: 'google', targetLanguage: 'auto' } })
+    b.updateConfig({ provider: 'google' })
+    await vi.waitFor(() => { expect(body.hooks.preferences.getSnapshot()).toEqual({ provider: 'google', targetLanguage: 'auto' }) })
+    expect(b.limits).toHaveBeenCalledTimes(2)
+    b.setCatalog({ maxTextChars: 8, availableProviders: ['bing', 'google'], preferences: { provider: 'google', targetLanguage: 'ja' } })
+    b.updateConfig({ targetLanguage: 'ja' })
+    await vi.waitFor(() => { expect(body.hooks.preferences.getSnapshot()).toEqual({ provider: 'google', targetLanguage: 'ja' }) })
+    expect(body.hooks.translationLimit.getSnapshot()).toBe(8)
+    expect(b.limits).toHaveBeenCalledTimes(3)
+    expect(b.ctx.slots.entries('conversation.chat.reasoning.body')).toHaveLength(1)
+    await dispose()
+    expect(b.configListenerCount()).toBe(0)
   } finally { await b.ctx.fiber.dispose() }
 })
 
@@ -166,12 +280,12 @@ it('does not install a reasoning renderer before authoritative metadata arrives,
   const b = await fixture(), pending = Promise.withResolvers<RemoteResult<CotTranslationSnapshot>>()
   b.limits.mockImplementationOnce(() => pending.promise)
   try {
-    const task = mountTranslation(b.ctx, contribution)
+    const task = mountTranslation(b.ctx, contribution, b.config)
     await vi.waitFor(() => { expect(b.limits).toHaveBeenCalledOnce() })
     expect(b.ctx.slots.entries('conversation.chat.reasoning.body')).toHaveLength(0)
     expect(b.translate).not.toHaveBeenCalled()
     b.setCatalog({ maxTextChars: 4, availableProviders: ['bing', 'google'], preferences: { provider: 'google', targetLanguage: 'ja' } })
-    b.invalidate()
+    b.updateConfig({ provider: 'google', targetLanguage: 'ja' })
     pending.resolve({ ok: true, value: { maxTextChars: 12, availableProviders: ['bing', 'google'], preferences: { provider: 'bing', targetLanguage: 'auto' } } })
     const dispose = await task
     const body = injectReasoning(b.ctx.slots.entries('conversation.chat.reasoning.body')[0]!, sourceSessionId)
@@ -184,9 +298,9 @@ it('does not install a reasoning renderer before authoritative metadata arrives,
 })
 
 it('refreshes accepted Host preferences and limits on invalidation and reconnect without adopting drafts', async () => {
-  const b = await fixture(false, { provider: 'google', targetLanguage: 'ja' })
+  const b = await fixture({ preferences: { provider: 'google', targetLanguage: 'ja' } })
   try {
-    const dispose = await mountTranslation(b.ctx, contribution)
+    const dispose = await mountTranslation(b.ctx, contribution, b.config)
     const body = injectReasoning(b.ctx.slots.entries('conversation.chat.reasoning.body')[0]!, sourceSessionId)
     bodyFace(body)
     const form = b.ctx.slots.entries('plugins.bundle.config')[0]!.inject!()
@@ -208,7 +322,7 @@ it.each(['resolve', 'reject'] as const)('cancels setup, joins the pending read, 
   const b = await fixture(), pending = Promise.withResolvers<RemoteResult<CotTranslationSnapshot>>()
   b.limits.mockImplementationOnce(() => pending.promise)
   try {
-    const fiber = b.ctx.plugin({ inject: [...inject], apply: ctx => mountTranslation(ctx, contribution) })
+    const fiber = b.ctx.plugin(b.plugin, b.config)
     await vi.waitFor(() => { expect(b.limits).toHaveBeenCalledOnce() })
     const querySignal = b.limits.mock.calls[0]![0]
     const disposing = fiber.dispose()
@@ -232,7 +346,7 @@ it.each(['resolve', 'reject'] as const)('cancels setup, joins the pending read, 
 it('holds new fragments during metadata refresh and rejects stale routing or limits before submission', async () => {
   const b = await fixture(), pending = Promise.withResolvers<RemoteResult<CotTranslationSnapshot>>()
   try {
-    const dispose = await mountTranslation(b.ctx, contribution)
+    const dispose = await mountTranslation(b.ctx, contribution, b.config)
     const body = injectReasoning(b.ctx.slots.entries('conversation.chat.reasoning.body')[0]!, sourceSessionId)
     bodyFace(body)
     b.limits.mockImplementationOnce(() => pending.promise)
@@ -257,7 +371,7 @@ it('holds new fragments during metadata refresh and rejects stale routing or lim
 it('rechecks the caller abort after a held metadata query completes', async () => {
   const b = await fixture(), pending = Promise.withResolvers<RemoteResult<CotTranslationSnapshot>>()
   try {
-    const dispose = await mountTranslation(b.ctx, contribution)
+    const dispose = await mountTranslation(b.ctx, contribution, b.config)
     const body = injectReasoning(b.ctx.slots.entries('conversation.chat.reasoning.body')[0]!, sourceSessionId)
     bodyFace(body)
     b.limits.mockImplementationOnce(() => pending.promise)
@@ -280,7 +394,7 @@ it('rolls back a failed initial metadata transport read', async () => {
   const b = await fixture()
   b.limits.mockRejectedValueOnce(new Error('metadata transport failed'))
   try {
-    await expect(mountTranslation(b.ctx, contribution)).rejects.toThrow('metadata transport failed')
+    await expect(mountTranslation(b.ctx, contribution, b.config)).rejects.toThrow('metadata transport failed')
     expect(b.ctx.slots.entries('conversation.chat.reasoning.body')).toHaveLength(0)
     expect(b.unmount).toHaveBeenCalledOnce()
   } finally { await b.ctx.fiber.dispose() }
@@ -289,7 +403,7 @@ it('rolls back a failed initial metadata transport read', async () => {
 it.each(['throw', 'refuse'] as const)('does not submit after a %s metadata refresh and retries metadata before the next fragment', async (outcome) => {
   const b = await fixture()
   try {
-    const dispose = await mountTranslation(b.ctx, contribution)
+    const dispose = await mountTranslation(b.ctx, contribution, b.config)
     const body = injectReasoning(b.ctx.slots.entries('conversation.chat.reasoning.body')[0]!, sourceSessionId)
     bodyFace(body)
     if (outcome === 'throw') b.limits.mockRejectedValueOnce(new Error('metadata unavailable'))
@@ -306,7 +420,7 @@ it.each(['throw', 'refuse'] as const)('does not submit after a %s metadata refre
 it.each(['resolve', 'reject'] as const)('joins an in-flight refresh and excludes a late %s during disposal', async (outcome) => {
   const b = await fixture(), pending = Promise.withResolvers<RemoteResult<CotTranslationSnapshot>>()
   try {
-    const dispose = await mountTranslation(b.ctx, contribution)
+    const dispose = await mountTranslation(b.ctx, contribution, b.config)
     const body = injectReasoning(b.ctx.slots.entries('conversation.chat.reasoning.body')[0]!, sourceSessionId)
     bodyFace(body)
     b.limits.mockImplementationOnce(() => pending.promise)
@@ -335,7 +449,7 @@ it('retains an invalidation raised synchronously while a refreshed snapshot is b
   const b = await fixture()
   let unsubscribe: (() => void) | undefined
   try {
-    const dispose = await mountTranslation(b.ctx, contribution)
+    const dispose = await mountTranslation(b.ctx, contribution, b.config)
     const body = injectReasoning(b.ctx.slots.entries('conversation.chat.reasoning.body')[0]!, sourceSessionId)
     bodyFace(body)
     let invalidated = false
@@ -360,7 +474,7 @@ it('advertises eligible paid routes without changing Bing selection or sending a
   b.setCatalog({ maxTextChars: 12, availableProviders: ['bing', 'google', 'deepseek-account', 'deepseek-official'],
     preferences: { provider: 'bing', targetLanguage: 'auto' } })
   try {
-    const dispose = await mountTranslation(b.ctx, contribution)
+    const dispose = await mountTranslation(b.ctx, contribution, b.config)
     const settings = b.ctx.slots.entries('plugins.bundle.config')[0]!.inject!()
     assert(typeof settings.refreshProviders === 'function')
     expect(settings.hooks).toBeTruthy()
@@ -373,12 +487,12 @@ it('advertises eligible paid routes without changing Bing selection or sending a
 })
 
 it.each(['deepseek-account', 'deepseek-official'] as const)('binds selected paid route %s and delegates unavailable cache lookup to the Host', async (provider) => {
-  const b = await fixture(false, { provider, targetLanguage: 'auto' })
+  const b = await fixture({ preferences: { provider, targetLanguage: 'auto' } })
   const catalog: CotTranslationSnapshot = { maxTextChars: 12,
     availableProviders: ['bing', 'google', 'deepseek-account', 'deepseek-official'], preferences: { provider, targetLanguage: 'auto' } }
   b.setCatalog(catalog)
   try {
-    const dispose = await mountTranslation(b.ctx, contribution)
+    const dispose = await mountTranslation(b.ctx, contribution, b.config)
     const sessionId = brandString<SessionId>('existing-viewed-session')
     const body = injectReasoning(b.ctx.slots.entries('conversation.chat.reasoning.body')[0]!, sessionId)
     bodyFace(body)
@@ -401,7 +515,7 @@ it.each(['llm/adapters-updated', 'deepseek-account/session-expired', 'deepseek-a
   'credentials/record-updated', 'credentials/reference-updated'])('refreshes eligibility when %s is forwarded', async (event) => {
   const b = await fixture()
   try {
-    const dispose = await mountTranslation(b.ctx, contribution)
+    const dispose = await mountTranslation(b.ctx, contribution, b.config)
     const settings = b.ctx.slots.entries('plugins.bundle.config')[0]!.inject!()
     const hooks = settings.hooks as { availableProviders: { getSnapshot: () => readonly string[] } }
     expect(hooks.availableProviders.getSnapshot()).toEqual(['bing', 'google'])

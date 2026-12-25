@@ -1,4 +1,4 @@
-/** Native application objects independent of evaluator ownership and persistence. */
+/** Native application objects independent of evaluator ownership and persistence, plus the ui-cua profile preferences. */
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
@@ -15,6 +15,8 @@ declare module '@deepseek-ai/dsh-llm' {
     'cua-inputs-released': { kind: 'cua-inputs-released' } & Extract<ContextFormed, { form: 'notice' }>
   }
 }
+
+export type { CuaProfileConfig } from './config-types.ts'
 
 /** One CUA operation submitted to the native client. */
 export interface CuaOperationSubmitEvent {

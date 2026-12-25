@@ -17,12 +17,17 @@ import { FontSettingsGroup } from '../src/client/FontSettingsGroup.tsx'
 import type { Shortcuts, ShortcutContext, ShortcutFixedInput, ShortcutGesture, ShortcutPlatform } from '@deepseek-ai/dsh-client-shortcuts/client'
 import { bindingKey, normalizeBinding, presentBinding } from '@deepseek-ai/dsh-client-shortcuts/protocol'
 import { ShortcutRegistry } from '../../shortcuts/src/client/registry.ts'
+import { syncedThemeConfig } from './synced-theme-config.ts'
 
 // These specs assert the shipped Chinese copy. The lane has no jsdom `window`,
 // so browser-language detection never runs and a fresh LocaleRuntime opens on
 // FALLBACK_LOCALE (en); bench stages zh explicitly on the locale instead.
 
 const SLOT = 'settings.general.item'
+const SECTION: ThemeSettings = {
+  preference: 'system', fontSize: 14, codeFontSize: 11, terminalFontSize: 13,
+  textFontFamily: '', codeFontFamily: '', terminalFontFamily: '',
+}
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -30,13 +35,14 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
-async function bench(isLoopback = true) {
+async function bench(isLoopback = true, initial: Partial<ThemeSettings> = {}) {
   const ctx = new Context()
   await ctx.plugin(SlotRegistry).await()
   const locale = new LocaleRuntime(ctx)
   locale.setLocale('zh')
   ctx.provide('locale', locale)
-  const section: Record<string, unknown> = { preference: 'system', fontSize: 14, codeFontSize: 11, terminalFontSize: 13, textFontFamily: '', codeFontFamily: '', terminalFontFamily: '' }
+  const section: Record<string, unknown> = { ...SECTION }
+  const synced = syncedThemeConfig(initial)
   const namespace = () => ({
     ns: THEME_SETTINGS_NAMESPACE,
     schema: ThemeSettingsSchema.toJSON(),
@@ -57,9 +63,16 @@ async function bench(isLoopback = true) {
   events.$host = { home: undefined, isLoopback }
   await ctx.plugin({ inject: [...settingsInject], apply: settingsApply }).await()
   return {
-    ctx, slots: ctx.get('slots') as SlotRegistry, locale, describe, mutate, events,
+    ctx, slots: ctx.get('slots') as SlotRegistry, locale, describe, mutate, events, synced,
     setHostSection: (next: Record<string, unknown>) => { Object.assign(section, next) },
   }
+}
+
+type Bench = Awaited<ReturnType<typeof bench>>
+
+/** Activate ui-theme with the bench's live Host-synced theme Config. */
+function mountTheme(b: Bench) {
+  return b.ctx.plugin({ inject: [...inject], apply }, b.synced.config)
 }
 
 /** Stand in for the settings shell: declare the General item slot from root. */
@@ -123,16 +136,19 @@ function fontKeyboard(ctx: Context, runtime: Shortcuts['runtime'] = 'desktop', p
 }
 
 /** Isolate theme write outcomes behind the same registered keyboard input. */
-async function keyboardTheme(host = stubConfigForm<ThemeSettings>()) {
+async function keyboardTheme(
+  host = stubConfigForm<ThemeSettings>(),
+  synced = syncedThemeConfig(),
+) {
   const ctx = new Context()
   ctx.provide('locale', new LocaleRuntime(ctx))
   const keyboard = fontKeyboard(ctx)
   const events: ThemeSnapshot[] = []
   ctx.on('theme/change', (snapshot) => { events.push(snapshot) })
   await ctx.plugin({ apply: (scope) => {
-    scope.provide('theme', new ThemeRuntime(scope, host.scope))
+    scope.provide('theme', new ThemeRuntime(scope, host.scope, synced.config))
   } }).await()
-  return { theme: ctx.get('theme') as ThemeRuntime, keyboard, events, host }
+  return { theme: ctx.get('theme') as ThemeRuntime, keyboard, events, host, synced }
 }
 
 describe('ui-theme apply', () => {
@@ -144,7 +160,7 @@ describe('ui-theme apply', () => {
     void b.slots.renderSlot('root', {})
     if (host === undefined) throw new Error('the root renderer did not receive its host')
     const root = host.root
-    const fiber = b.ctx.plugin({ inject: [...inject], apply })
+    const fiber = mountTheme(b)
     await fiber.await()
     const theme = b.ctx.get('theme') as ThemeRuntime
     const source = root.getSnapshot().hooks['theme']
@@ -199,14 +215,10 @@ describe('ui-theme apply', () => {
 
   it('adopts all durable font sizes together after a refused batch settles', async () => {
     const host = stubConfigForm<ThemeSettings>()
-    const section: ThemeSettings = { preference: 'system', fontSize: 14, codeFontSize: 11, terminalFontSize: 13,
-      textFontFamily: '', codeFontFamily: '', terminalFontFamily: '' }
-    host.publish({ status: 'ready', value: section, revision: 1, writable: true })
-    const { theme, keyboard } = await keyboardTheme(host)
+    const { theme, keyboard } = await keyboardTheme(host, syncedThemeConfig(SECTION))
     const write = Promise.withResolvers<boolean>()
     host.mutate.mockReturnValue(write.promise)
     keyboard.press()
-    host.publish({ value: section, revision: 2 })
     expect(theme.getTheme().fontSizes).toEqual({ text: 15, code: 12, terminal: 14 })
     write.resolve(false)
     await vi.waitFor(() => { expect(theme.getTheme().fontSizes).toEqual({ text: 14, code: 11, terminal: 13 }) })
@@ -216,7 +228,7 @@ describe('ui-theme apply', () => {
     const b = await bench()
     const keyboard = fontKeyboard(b.ctx, 'desktop', platform)
     declareItems(b.slots)
-    const fiber = b.ctx.plugin({ inject: [...inject], apply })
+    const fiber = mountTheme(b)
     await fiber.await()
     const theme = b.ctx.get('theme') as ThemeRuntime
     const { instance, face } = fontSettingsFaceOf(b.slots)
@@ -248,7 +260,7 @@ describe('ui-theme apply', () => {
   it('presents both desktop font actions with their accepted physical combinations', async () => {
     const b = await bench()
     const keyboard = fontKeyboard(b.ctx)
-    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    await mountTheme(b).await()
     expect(keyboard.registry.fixedCatalog.getSnapshot().map(row => ({
       label: row.label, keys: row.keys, bindings: row.bindings.map(bindingKey),
     }))).toMatchInlineSnapshot(`
@@ -282,7 +294,7 @@ describe('ui-theme apply', () => {
   it('consumes font shortcuts at either size limit without persisting another write', async () => {
     const b = await bench()
     const keyboard = fontKeyboard(b.ctx)
-    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    await mountTheme(b).await()
     const theme = b.ctx.get('theme') as ThemeRuntime
     theme.setFontSize('text', 22)
     theme.setFontSize('code', 16)
@@ -303,14 +315,14 @@ describe('ui-theme apply', () => {
   it('leaves browser zoom and locally owned input unchanged', async () => {
     const browser = await bench()
     const web = fontKeyboard(browser.ctx, 'web')
-    await browser.ctx.plugin({ inject: [...inject], apply }).await()
+    await mountTheme(browser).await()
     expect(web.registry.fixedCatalog.getSnapshot()).toEqual([])
     expect(web.press()).not.toHaveBeenCalled()
     await browser.ctx.fiber.dispose()
 
     const b = await bench()
     const keyboard = fontKeyboard(b.ctx)
-    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    await mountTheme(b).await()
     for (const gesture of [
       { composing: true }, { defaultPrevented: true }, { repeat: true }, { alt: true },
       { meta: false }, { control: true }, { code: 'KeyA' }, { code: 'Minus', shift: true },
@@ -329,7 +341,7 @@ describe('ui-theme apply', () => {
   it('provides the service, registers localized copy, and registers the Appearance and font rows (declaration before or after apply)', async () => {
     const before = await bench()
     declareItems(before.slots)
-    await before.ctx.plugin({ inject: [...inject], apply }).await()
+    await mountTheme(before).await()
     expect(before.locale.bind(SETTINGS_NS)('appearance.title')).toBe('外观')
     expect(before.locale.bind(SETTINGS_NS)('fontSize.text.title')).toBe('字号大小')
     before.locale.setLocale('en')
@@ -341,7 +353,7 @@ describe('ui-theme apply', () => {
     expect(fontEntry.locale).toBe(SETTINGS_NS)
 
     const after = await bench()
-    const fiber = after.ctx.plugin({ inject: [...inject], apply })
+    const fiber = mountTheme(after)
     await fiber.await()
     expect(after.slots.entries(SLOT)).toHaveLength(0)
     declareItems(after.slots)
@@ -353,7 +365,7 @@ describe('ui-theme apply', () => {
   it('projects service snapshots into the row store and routes face writes back', async () => {
     const b = await bench()
     declareItems(b.slots)
-    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    await mountTheme(b).await()
     const theme = b.ctx.get('theme') as ThemeRuntime
     // An event ahead of any inject hits the unbound-actions arm.
     theme.setTheme('dark')
@@ -373,7 +385,7 @@ describe('ui-theme apply', () => {
   it('projects font-size snapshots into its row store and routes face writes back', async () => {
     const b = await bench()
     declareItems(b.slots)
-    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    await mountTheme(b).await()
     const theme = b.ctx.get('theme') as ThemeRuntime
     // An event ahead of any inject hits the unbound-actions arm.
     theme.setFontSize('text', 16)
@@ -391,7 +403,7 @@ describe('ui-theme apply', () => {
   it('projects font snapshots into the shared font store and routes group writes by role', async () => {
     const b = await bench()
     declareItems(b.slots)
-    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    await mountTheme(b).await()
     const theme = b.ctx.get('theme') as ThemeRuntime
     theme.setFontFamily('code', 'Iosevka')
 
@@ -405,33 +417,28 @@ describe('ui-theme apply', () => {
     await vi.waitFor(() => { expect(b.mutate).toHaveBeenCalledTimes(3) })
   })
 
-  it('loads Host settings at boot, refreshes its namespace, and persists for a trusted remote page', async () => {
-    const b = await bench()
-    // The shared mirror read once at bench time; a Host-side change reaches it
-    // through the document invalidation, exactly as production announces one.
-    b.setHostSection({ preference: 'dark', fontSize: 17 })
-    b.events.emit('settings/document-updated', [THEME_SETTINGS_NAMESPACE, 0])
+  it('adopts Host-synced values at boot, follows live changes without reload, and persists for a trusted remote page', async () => {
+    const b = await bench(true, { preference: 'dark', fontSize: 17 })
     declareItems(b.slots)
-    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    await mountTheme(b).await()
     const theme = b.ctx.get('theme') as ThemeRuntime
-    await vi.waitFor(() => { expect(theme.getTheme().preference).toBe('dark') })
-    expect(theme.getTheme().fontSizes.text).toBe(17)
-    // The mirror refreshes on every document commit (ns-agnostic); the scope's
-    // derived value only moves when its own namespace changed.
-    b.events.emit('settings/document-updated', ['unrelated', 0])
-    await vi.waitFor(() => { expect(b.describe).toHaveBeenCalledTimes(3) })
     expect(theme.getTheme().preference).toBe('dark')
-    b.setHostSection({ preference: 'light' })
-    b.events.emit('settings/document-updated', [THEME_SETTINGS_NAMESPACE, 0])
-    await vi.waitFor(() => { expect(theme.getTheme().preference).toBe('light') })
-    b.setHostSection({ preference: 'dark' })
-    b.ctx.emit('connection/reset')
-    await vi.waitFor(() => { expect(theme.getTheme().preference).toBe('dark') })
+    expect(theme.getTheme().fontSizes.text).toBe(17)
+    // A Host Config change reaches the running plugin without a page reload.
+    b.synced.set({
+      preference: 'light', fontSize: 21, codeFontSize: 14, terminalFontSize: 16,
+      textFontFamily: 'Inter', codeFontFamily: 'Iosevka', terminalFontFamily: 'Menlo',
+    })
+    expect(b.ctx.get('theme')).toBe(theme)
+    expect(theme.getTheme().preference).toBe('light')
+    expect(theme.getTheme().fontSizes).toEqual({ text: 21, code: 14, terminal: 16 })
+    expect(theme.getTheme().fontFamilies).toEqual({ text: '"Inter"', code: '"Iosevka"', terminal: '"Menlo"' })
+    expect(b.mutate).not.toHaveBeenCalled()
 
     // A non-loopback page persists through the same path as loopback.
     const remote = await bench(false)
     declareItems(remote.slots)
-    await remote.ctx.plugin({ inject: [...inject], apply }).await()
+    await mountTheme(remote).await()
     const remoteTheme = remote.ctx.get('theme') as ThemeRuntime
     remoteTheme.setTheme('dark')
     await vi.waitFor(() => {
@@ -439,38 +446,38 @@ describe('ui-theme apply', () => {
     })
   })
 
-  it('activates before a slow settings refresh and converges when it settles', async () => {
+  it('activates from boot values before Host-synced values arrive and adopts them live while a settings refresh hangs', async () => {
     const b = await bench()
-    b.setHostSection({ preference: 'dark' })
     const describe = b.describe.getMockImplementation()!
     const pending = deferred<Awaited<ReturnType<typeof describe>>>()
     b.describe.mockImplementationOnce(() => pending.promise)
-    // The refresh hangs on the wire; the mirror keeps serving the last good
-    // answer, so activation never blocks on the settings transport.
+    // A hanging settings refresh never blocks activation or synced adoption.
     b.events.emit('settings/document-updated', [THEME_SETTINGS_NAMESPACE, 0])
-    const fiber = b.ctx.plugin({ inject: [...inject], apply })
+    const fiber = mountTheme(b)
     await fiber.await()
     const theme = b.ctx.get('theme') as ThemeRuntime
     expect(theme.getTheme().preference).toBe('system')
+    b.synced.set({ ...SECTION, preference: 'dark' })
+    expect(theme.getTheme().preference).toBe('dark')
     pending.resolve(await describe())
-    await vi.waitFor(() => { expect(theme.getTheme().preference).toBe('dark') })
     await fiber.dispose()
   })
 
-  it('ignores an invalid preference crossing the settings wire', async () => {
+  it('does not read runtime values from settings-mirror updates', async () => {
     const b = await bench()
-    b.setHostSection({ preference: 'sepia' })
+    b.setHostSection({ preference: 'dark', fontSize: 18 })
     b.events.emit('settings/document-updated', [THEME_SETTINGS_NAMESPACE, 0])
-    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    await mountTheme(b).await()
     const theme = b.ctx.get('theme') as ThemeRuntime
     await vi.waitFor(() => { expect(b.describe).toHaveBeenCalledTimes(2) })
     expect(theme.getTheme().preference).toBe('system')
+    expect(theme.getTheme().fontSizes.text).toBe(14)
   })
 
   it('recovers after an HMR collapse of the declaring entry (stale disposer must not block)', async () => {
     const b = await bench()
     const host = declareItems(b.slots)
-    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    await mountTheme(b).await()
     expect(b.slots.entries(SLOT)).toHaveLength(2)
 
     // Collapse: the declarer dies, the cascade removes our entries while the
@@ -487,7 +494,7 @@ describe('ui-theme apply', () => {
   it('teardown removes the rows and the dictionaries; teardown without a declaration is quiet', async () => {
     const b = await bench()
     declareItems(b.slots)
-    const fiber = b.ctx.plugin({ inject: [...inject], apply })
+    const fiber = mountTheme(b)
     await fiber.await()
     expect(b.slots.entries(SLOT)).toHaveLength(2)
     await fiber.dispose()
@@ -497,7 +504,7 @@ describe('ui-theme apply', () => {
 
     // Never-declared bench: the effect disposer's dispose arm stays undefined.
     const quiet = await bench()
-    const f2 = quiet.ctx.plugin({ inject: [...inject], apply })
+    const f2 = mountTheme(quiet)
     await f2.await()
     await f2.dispose()
     expect(quiet.slots.entries(SLOT)).toHaveLength(0)

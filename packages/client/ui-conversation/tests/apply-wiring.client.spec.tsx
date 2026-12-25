@@ -7,7 +7,10 @@ import {
 } from '@deepseek-ai/dsh-client-test-runtime'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+import type { SyncedConfig } from '@deepseek-ai/dsh-client-config/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { BusyEnterBehavior } from '../src/submission-settings.ts'
+import type { ConversationConfig } from '../src/types.ts'
 import {
   apply, inject, type ConversationInjected, type ConversationShellInjected, type ViewTab,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -16,16 +19,63 @@ usePinnedBrowserLanguages('zh-CN')
 
 const SID = 'session-1' as SessionId
 
-async function bench(options: { declareConversation?: boolean } = {}) {
+interface BenchOptions {
+  declareConversation?: boolean
+  provideConfig?: boolean
+  config?: SyncedConfig<ConversationConfig>
+  resolveConfigByPackage?: (packageName: string) => unknown
+  modules?: { entries: { state: ObservableSnapshot<unknown> } }
+}
+
+function liveConversationConfig(initial: { busyEnter: BusyEnterBehavior; maxConcurrentFileUploads: number }) {
+  const busyEnter = createSnapshotStore<BusyEnterBehavior | undefined>(initial.busyEnter)
+  const maxConcurrentFileUploads = createSnapshotStore<number | undefined>(initial.maxConcurrentFileUploads)
+  const config = {
+    busyEnter: { ...busyEnter, get: busyEnter.getSnapshot },
+    maxConcurrentFileUploads: { ...maxConcurrentFileUploads, get: maxConcurrentFileUploads.getSnapshot },
+  } as SyncedConfig<ConversationConfig>
+  return { config, busyEnter }
+}
+
+/** One ui-settings activation's synced Config and the Client Modules state announcing activation lifecycle changes. */
+function uiSettingsActivations() {
+  const state = createSnapshotStore({ syncing: false, failures: [] })
+  let current: { enabled: ObservableSnapshot<boolean | undefined> } | undefined
+  const announce = (): void => { state.set({ syncing: false, failures: [] }) }
+  const resolveConfigByPackage = vi.fn((packageName: string) =>
+    packageName === '@deepseek-ai/dsh-client-ui-settings' ? current : undefined)
+  return {
+    modules: { entries: { state } },
+    resolveConfigByPackage,
+    present(activation: { enabled: ObservableSnapshot<boolean | undefined> } | undefined) {
+      current = activation
+      announce()
+    },
+  }
+}
+
+function activation(enabled: boolean | undefined) {
+  return { enabled: createSnapshotStore<boolean | undefined>(enabled) }
+}
+
+async function bench(options: BenchOptions = {}) {
   const runtime = await SlotTestRuntime.create()
-  const developerTools = createSnapshotStore(true)
+  const developerTools = createSnapshotStore<boolean | undefined>(true)
+  const provideConfig = (): void => {
+    runtime.ctx.provide('config', {
+      resolveConfigByPackage: options.resolveConfigByPackage ?? ((packageName: string) =>
+        packageName === '@deepseek-ai/dsh-client-ui-settings' ? { enabled: developerTools } : undefined),
+    } as never)
+  }
+  if (options.provideConfig !== false) provideConfig()
+  if (options.modules !== undefined) runtime.ctx.provide('modules', options.modules as never)
   runtime.ctx.provide('uiWorkspace', {
     openWorkspace: vi.fn(async (_workspaceId: unknown, beforeOpen: (id: SessionId) => void) => {
       beforeOpen(SID)
     }),
     openSession: vi.fn(),
   } as never)
-  runtime.ctx.provide('configForms', { developerTools: { enabled: developerTools }, get: () => stubConfigForm().scope } as never)
+  runtime.ctx.provide('configForms', { get: () => stubConfigForm().scope } as never)
   const locale = new LocaleRuntime(runtime.ctx)
   runtime.ctx.provide('locale', locale)
   runtime.slots.installLocale(locale)
@@ -37,9 +87,12 @@ async function bench(options: { declareConversation?: boolean } = {}) {
       'settings.general.group.interaction.item': { kind: 'list', scope: 'root' },
     }, (_props: { renderSlot?: unknown }) => null)
   }
-  const feature = await runtime.mount({ inject: [...inject], apply }, syncedConfig({ busyEnter: 'queue', maxConcurrentFileUploads: 2 }))
+  const feature = await runtime.mount(
+    { inject: [...inject], apply },
+    options.config ?? syncedConfig({ busyEnter: 'queue', maxConcurrentFileUploads: 2 }),
+  )
   if (options.declareConversation !== false) runtime.renderRoot()
-  return { runtime, feature, developerTools }
+  return { runtime, feature, developerTools, provideConfig }
 }
 
 function entry(
@@ -47,6 +100,11 @@ function entry(
   key: 'main.conversation' | 'conversation.session' | 'conversation.session.header',
 ) {
   return runtime.slots.entries(key)[0] as { store?: unknown } | undefined
+}
+
+function conversationViewsSource(runtime: SlotTestRuntime): ObservableSnapshot<readonly ViewTab[]> {
+  const header = runtime.slots.entries('conversation.session.header')[0]!
+  return (header.inject!() as { hooks: { conversationViews: ObservableSnapshot<readonly ViewTab[]> } }).hooks.conversationViews
 }
 
 describe('target-neutral Conversation apply wiring', () => {
@@ -91,6 +149,111 @@ describe('target-neutral Conversation apply wiring', () => {
     expect(source.getSnapshot().map(tab => tab.id)).toEqual(['chat', 'probe'])
     b.developerTools.set(true)
     expect(source.getSnapshot().map(tab => tab.id)).toEqual(['chat', 'trajectory', 'probe'])
+    await b.runtime.dispose()
+  })
+
+  it('hides Trajectory until the ui-settings synced Config resolves and follows cleared and restored values', async () => {
+    const b = await bench({ provideConfig: false })
+    const header = b.runtime.slots.entries('conversation.session.header')[0]!
+    const source = (header.inject!() as { hooks: { conversationViews: ObservableSnapshot<readonly ViewTab[]> } }).hooks.conversationViews
+    for (const id of ['chat', 'trajectory', 'probe']) {
+      b.runtime.slots.register({ name: 'conversation.view', id, label: id }, (() => null) as never)
+    }
+    await vi.waitFor(() => { expect(source.getSnapshot().map(tab => tab.id)).toEqual(['chat', 'probe']) })
+
+    b.developerTools.set(undefined)
+    b.provideConfig()
+    await vi.waitFor(() => { expect(source.getSnapshot().map(tab => tab.id)).toEqual(['chat', 'probe']) })
+    b.developerTools.set(true)
+    expect(source.getSnapshot().map(tab => tab.id)).toEqual(['chat', 'trajectory', 'probe'])
+    b.developerTools.set(false)
+    expect(source.getSnapshot().map(tab => tab.id)).toEqual(['chat', 'probe'])
+    b.developerTools.set(true)
+    expect(source.getSnapshot().map(tab => tab.id)).toEqual(['chat', 'trajectory', 'probe'])
+    await b.runtime.dispose()
+  })
+
+  it('keeps Trajectory hidden while no ui-settings activation resolves a synced Config', async () => {
+    const b = await bench({ provideConfig: false })
+    const resolveConfigByPackage = vi.fn(() => undefined)
+    b.runtime.ctx.provide('config', { resolveConfigByPackage } as never)
+    const header = b.runtime.slots.entries('conversation.session.header')[0]!
+    const source = (header.inject!() as { hooks: { conversationViews: ObservableSnapshot<readonly ViewTab[]> } }).hooks.conversationViews
+    for (const id of ['chat', 'trajectory']) {
+      b.runtime.slots.register({ name: 'conversation.view', id, label: id }, (() => null) as never)
+    }
+    await vi.waitFor(() => { expect(resolveConfigByPackage.mock.calls.length).toBeGreaterThanOrEqual(2) })
+    expect(source.getSnapshot().map(tab => tab.id)).toEqual(['chat'])
+    await b.runtime.dispose()
+  })
+
+  it('shows Trajectory when the ui-settings activation appears after the Conversation mounts', async () => {
+    const ui = uiSettingsActivations()
+    const b = await bench({ resolveConfigByPackage: ui.resolveConfigByPackage, modules: ui.modules })
+    const source = conversationViewsSource(b.runtime)
+    for (const id of ['chat', 'trajectory', 'probe']) {
+      b.runtime.slots.register({ name: 'conversation.view', id, label: id }, (() => null) as never)
+    }
+    await vi.waitFor(() => { expect(source.getSnapshot().map(tab => tab.id)).toEqual(['chat', 'probe']) })
+
+    const first = activation(true)
+    ui.present(first)
+    await vi.waitFor(() => { expect(source.getSnapshot().map(tab => tab.id)).toEqual(['chat', 'trajectory', 'probe']) })
+    first.enabled.set(false)
+    expect(source.getSnapshot().map(tab => tab.id)).toEqual(['chat', 'probe'])
+    first.enabled.set(true)
+    expect(source.getSnapshot().map(tab => tab.id)).toEqual(['chat', 'trajectory', 'probe'])
+    await b.runtime.dispose()
+  })
+
+  it('resubscribes when the ui-settings activation is replaced and ignores its released Config', async () => {
+    const ui = uiSettingsActivations()
+    const b = await bench({ resolveConfigByPackage: ui.resolveConfigByPackage, modules: ui.modules })
+    const source = conversationViewsSource(b.runtime)
+    for (const id of ['chat', 'trajectory', 'probe']) {
+      b.runtime.slots.register({ name: 'conversation.view', id, label: id }, (() => null) as never)
+    }
+    const first = activation(true)
+    ui.present(first)
+    await vi.waitFor(() => { expect(source.getSnapshot().map(tab => tab.id)).toEqual(['chat', 'trajectory', 'probe']) })
+
+    const replacement = activation(false)
+    ui.present(replacement)
+    expect(source.getSnapshot().map(tab => tab.id)).toEqual(['chat', 'probe'])
+    first.enabled.set(false)
+    first.enabled.set(true)
+    expect(source.getSnapshot().map(tab => tab.id)).toEqual(['chat', 'probe'])
+    replacement.enabled.set(true)
+    expect(source.getSnapshot().map(tab => tab.id)).toEqual(['chat', 'trajectory', 'probe'])
+    replacement.enabled.set(undefined)
+    expect(source.getSnapshot().map(tab => tab.id)).toEqual(['chat', 'probe'])
+    await b.runtime.dispose()
+  })
+
+  it('hides Trajectory when the ui-settings activation is removed', async () => {
+    const ui = uiSettingsActivations()
+    const b = await bench({ resolveConfigByPackage: ui.resolveConfigByPackage, modules: ui.modules })
+    const source = conversationViewsSource(b.runtime)
+    for (const id of ['chat', 'trajectory']) {
+      b.runtime.slots.register({ name: 'conversation.view', id, label: id }, (() => null) as never)
+    }
+    ui.present(activation(true))
+    await vi.waitFor(() => { expect(source.getSnapshot().map(tab => tab.id)).toEqual(['chat', 'trajectory']) })
+    ui.present(undefined)
+    expect(source.getSnapshot().map(tab => tab.id)).toEqual(['chat'])
+    await b.runtime.dispose()
+  })
+
+  it('follows a live Host-synced busy-Enter change without remounting', async () => {
+    const live = liveConversationConfig({ busyEnter: 'queue', maxConcurrentFileUploads: 2 })
+    const b = await bench({ config: live.config })
+    const row = b.runtime.slots.entries('settings.general.group.interaction.item')[0]!
+    const injected = row.inject!() as { hooks: { busyEnter: ObservableSnapshot<BusyEnterBehavior> } }
+    expect(injected.hooks.busyEnter.getSnapshot()).toBe('queue')
+    live.busyEnter.set('steer')
+    expect(injected.hooks.busyEnter.getSnapshot()).toBe('steer')
+    live.busyEnter.set(undefined)
+    expect(injected.hooks.busyEnter.getSnapshot()).toBe('queue')
     await b.runtime.dispose()
   })
   it('waits for the layout-owned conversation declaration before registering its subtree', async () => {

@@ -4,7 +4,7 @@
  * Agent keep the actual delivery-window authority.
  */
 import {
-  createSnapshotStore, type SnapshotStore,
+  createSnapshotStore, type ObservableSnapshot, type SnapshotStore,
 } from '@deepseek-ai/dsh-client-store'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {
@@ -41,22 +41,29 @@ export function resolveSubmitMode(
 /**
  * Busy-Enter preference shared by the composer bar inject face and its
  * Settings row: one live store the bar's submission gestures and Send label
- * read, backed by the Host user-settings document when one is composed.
+ * read, following the Host-synced preference when one is composed and writing
+ * changes through the Settings form.
  */
 export class ComposerSubmissionPolicy {
   /** Reactive preference source for the composer bar and the Settings row. */
   readonly busyEnter: SnapshotStore<BusyEnterBehavior> = createSnapshotStore(DEFAULT_BUSY_ENTER_BEHAVIOR)
   private readonly unsubscribe: (() => void) | undefined
-  private readonly host: ConfigForm<ConversationSettings> | undefined
+  private readonly preference: ObservableSnapshot<BusyEnterBehavior | undefined> | undefined
+  private readonly writer: Pick<ConfigForm<ConversationSettings>, 'set'> | undefined
 
   /**
-   * @param host Shared configuration form; omitted keeps the browser-local default.
+   * @param preference Host-synced busy-Enter preference; omitted keeps the browser-local default.
+   * @param writer Durable settings writer; omitted keeps changes browser-local.
    */
-  constructor(host?: ConfigForm<ConversationSettings>) {
-    this.host = host
-    if (host !== undefined) {
-      this.unsubscribe = host.subscribe(() => { this.adopt(host) })
-      this.adopt(host)
+  constructor(
+    preference?: ObservableSnapshot<BusyEnterBehavior | undefined>,
+    writer?: Pick<ConfigForm<ConversationSettings>, 'set'>,
+  ) {
+    this.preference = preference
+    this.writer = writer
+    if (preference !== undefined) {
+      this.unsubscribe = preference.subscribe(() => { this.adopt() })
+      this.adopt()
     }
   }
 
@@ -65,22 +72,26 @@ export class ComposerSubmissionPolicy {
 
   /**
    * Change the busy-state submission behavior; the live value publishes
-   * before the durable write starts.
+   * before the durable write starts, and a refused write restores the
+   * Host-synced preference.
    * @param behavior - Queue or Steer.
    */
   setBusyEnter(behavior: BusyEnterBehavior): void {
     if (this.busyEnter.getSnapshot() === behavior) return
     this.busyEnter.set(behavior)
-    void this.host?.set(BUSY_ENTER_FIELD, behavior)
+    const write = this.writer?.set(BUSY_ENTER_FIELD, behavior)
+    if (write === undefined) return
+    void write.then(
+      (accepted) => { if (!accepted) this.adopt() },
+      // A failed transport leaves the Host-synced preference authoritative.
+      () => { this.adopt() },
+    )
   }
 
-  /**
-   * Adopt the scope's accepted durable behavior without writing it back.
-   * @param host - the constructor-narrowed scope driving this adoption.
-   */
-  private adopt(host: ConfigForm<ConversationSettings>): void {
-    const section = host.getSnapshot().value
-    if (section === undefined || this.busyEnter.getSnapshot() === section.busyEnter) return
-    this.busyEnter.set(section.busyEnter)
+  /** Adopt the Host-synced preference without writing it back; absence uses the Host schema default. */
+  private adopt(): void {
+    const preferred = this.preference?.getSnapshot() ?? DEFAULT_BUSY_ENTER_BEHAVIOR
+    if (this.busyEnter.getSnapshot() === preferred) return
+    this.busyEnter.set(preferred)
   }
 }

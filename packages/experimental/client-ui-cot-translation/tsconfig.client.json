@@ -19,6 +19,9 @@
       "path": "../../api/remotes/tsconfig.client.json"
     },
     {
+      "path": "../../client/config"
+    },
+    {
       "path": "../../client/locale/tsconfig.client.json"
     },
     {

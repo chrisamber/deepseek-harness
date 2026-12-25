@@ -4,11 +4,13 @@
  * @see [Appearance and font size](../../README.md#appearance-and-font-size)
  */
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
+import type { SyncedConfig } from '@deepseek-ai/dsh-client-config/types'
 import type { BoundActions, RootStandardSourceContribution, SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ShortcutCommandId } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type { NormalizedBinding } from '@deepseek-ai/dsh-client-shortcuts/protocol'
 // Type-only: the ctx.configForms Context merge. Cross-plugin collaboration
 // goes through the service, never a value import (client bundle purity gate).
+// The form surface serves durable writes; runtime preferences arrive through SyncedConfig.
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 // Type-only: pulls the locale plugin's Context merge (ctx.locale).
 import type {} from '@deepseek-ai/dsh-client-locale/client'
@@ -29,6 +31,7 @@ import {
   THEME_PREFERENCE_FIELD, THEME_SETTINGS_NAMESPACE,
   type FontFamilies, type FontRole, type FontSizes, type ThemePreference, type ThemeSettings,
 } from '../theme-settings.ts'
+import type { ThemeConfig } from '../types.ts'
 
 export type { AppearanceRowComponentProps, AppearanceRowInjected } from './AppearanceRow.tsx'
 export type { FontSettingsGroupProps, FontSettingsInjected } from './FontSettingsGroup.tsx'
@@ -179,6 +182,23 @@ const BUILTIN_INSPECT_TOKENS: readonly ThemeTokenInspection[] = Object.freeze([
   { name: '--dsw-specific-sidebar-fill', description: 'Sidebar column and title-row background.', valueType: 'CSS color', requiresLightAndDark: true, cssVariable: '--dsw-specific-sidebar-fill' },
 ])
 
+/** Host Config fields whose synced values drive the runtime. */
+const SYNCED_THEME_FIELDS = [
+  'preference', 'fontSize', 'codeFontSize', 'terminalFontSize',
+  'textFontFamily', 'codeFontFamily', 'terminalFontFamily',
+] as const satisfies readonly (keyof ThemeConfig)[]
+
+/** Host schema defaults used when a synced field is absent; matches the Host Config schema defaults. */
+const ABSENT_THEME_SETTINGS: Readonly<ThemeSettings> = Object.freeze({
+  preference: DEFAULT_PREFERENCE,
+  fontSize: DEFAULT_FONT_SIZES.text,
+  codeFontSize: DEFAULT_FONT_SIZES.code,
+  terminalFontSize: DEFAULT_FONT_SIZES.terminal,
+  textFontFamily: '',
+  codeFontFamily: '',
+  terminalFontFamily: '',
+})
+
 /**
  * Theme registry and preference owner. `light`/`dark` are built in (the base
  * stylesheets carry both palettes); third-party themes register alias-layer
@@ -186,20 +206,24 @@ const BUILTIN_INSPECT_TOKENS: readonly ThemeTokenInspection[] = Object.freeze([
  * through {@link setTheme}; continuous sync only through the `theme/change`
  * event. {@link overrideTokens} stacks partial token layers over the active
  * theme without touching the registry.
- * The service holds the `prefers-color-scheme` media query (environment
- * sensing, not presentation) and re-emits when the OS scheme flips while the
- * preference is `system`.
+ * Runtime preferences follow the Host-synced Config live; writes still use
+ * the settings form surface. The service holds the `prefers-color-scheme`
+ * media query (environment sensing, not presentation) and re-emits when the OS
+ * scheme flips while the preference is `system`.
  */
 export class ThemeRuntime {
   private readonly ctx: ClientContext
-  private readonly host: ConfigForm<ThemeSettings>
+  private readonly writer: Pick<ConfigForm<ThemeSettings>, 'set' | 'mutate'>
+  private readonly config: SyncedConfig<ThemeConfig> | undefined
   private themes: ThemeDefinition[] = [...BUILTIN_THEMES]
   private preference: ThemePreference
   private fontSizes: FontSizes = bootstrapFontSizes()
   private fontFamilies: FontFamilies = bootstrapFontFamilies()
   private revision = 0
-  /** Own settings writes not yet settled; adoption waits for zero so a Host echo of an earlier write cannot revert a later local change. */
+  /** Own settings writes not yet settled; adoption waits for zero so an echo of an earlier write cannot revert a later local change. */
   private pendingWrites = 0
+  /** A synced change or refused write awaits adoption once pending writes settle. */
+  private adoptPending = false
   private snapshot: ThemeSnapshot
   private readonly media: MediaQueryList | undefined
   /** Override layers by source; seq (monotonic) is the stacking order. */
@@ -208,12 +232,19 @@ export class ThemeRuntime {
 
   /**
    * @param ctx - owning context (change events are emitted on it; the
-   * media-query and scope listeners are released through ctx.effect on dispose).
-   * @param host - durable preference scope owned by the same plugin.
+   * media-query and synced listeners are released through ctx.effect on dispose).
+   * @param writer - durable preference write surface owned by the same plugin.
+   * @param config - Host-synced preferences, read at construction and followed
+   * live; omitted when no synced values exist, leaving boot values in place.
    */
-  constructor(ctx: ClientContext, host: ConfigForm<ThemeSettings>) {
+  constructor(
+    ctx: ClientContext,
+    writer: Pick<ConfigForm<ThemeSettings>, 'set' | 'mutate'>,
+    config?: SyncedConfig<ThemeConfig>,
+  ) {
     this.ctx = ctx
-    this.host = host
+    this.writer = writer
+    this.config = config
     this.preference = bootstrapPreference()
     // Non-browser runs (node e2e booting the client tree) have no matchMedia.
     this.media = typeof matchMedia === 'undefined' ? undefined : matchMedia('(prefers-color-scheme: dark)')
@@ -229,7 +260,16 @@ export class ThemeRuntime {
         return () => { media.removeEventListener('change', onChange) }
       }, 'ui-theme: prefers-color-scheme listener')
     }
-    ctx.effect(() => host.subscribe(() => { this.adopt() }), 'ui-theme: settings scope adoption')
+    if (config !== undefined) {
+      const onSyncedChange = (): void => {
+        this.adoptPending = true
+        this.adopt()
+      }
+      ctx.effect(() => {
+        const disposers = SYNCED_THEME_FIELDS.map(field => config[field].subscribe(onSyncedChange))
+        return () => { for (const dispose of disposers) dispose() }
+      }, 'ui-theme: synced config adoption')
+    }
     this.adopt()
     installFontSizeShortcuts(ctx, (delta) => { this.adjustFontSizes(delta) })
   }
@@ -263,7 +303,7 @@ export class ThemeRuntime {
 
   /**
    * Switch the theme preference — the only user preference write entry.
-   * Built-in preferences are written through the settings scope and every
+   * Built-in preferences are written through the settings writer and every
    * accepted value emits `theme/change`.
    * @param id - a registered theme id or `system`; unknown ids throw.
    */
@@ -273,13 +313,13 @@ export class ThemeRuntime {
     }
     if (this.preference === id) return
     this.preference = id as ThemePreference
-    if (isThemePreference(id)) this.write(() => this.host.set(THEME_PREFERENCE_FIELD, id))
+    if (isThemePreference(id)) this.write(() => this.writer.set(THEME_PREFERENCE_FIELD, id))
     this.publish()
   }
 
   /**
    * Change one role's font size. Accepted
-   * values are written through the settings scope and emit `theme/change`.
+   * values are written through the settings writer and emit `theme/change`.
    * @param role - font role.
    * @param px - integer px within the role's `FONT_SIZE_SPECS` range; out-of-range or fractional values throw.
    */
@@ -288,7 +328,7 @@ export class ThemeRuntime {
     if (!isFontSize(role, px)) throw new Error(`${role} font size ${px} is outside ${spec.min}..${spec.max}`)
     if (this.fontSizes[role] === px) return
     this.fontSizes = Object.freeze({ ...this.fontSizes, [role]: px })
-    this.write(() => this.host.set(spec.field, px))
+    this.write(() => this.writer.set(spec.field, px))
     this.publish()
   }
 
@@ -310,13 +350,13 @@ export class ThemeRuntime {
     const ops = Object.entries(fields).map(([field, value]) => ({ op: 'set' as const, path: [field], value }))
     if (ops.length === 0) return
     this.fontSizes = Object.freeze(fontSizes)
-    this.write(() => this.host.mutate(ops))
+    this.write(() => this.writer.mutate(ops))
     this.publish()
   }
 
   /**
    * Change one role's font list — the only font-family write entry. The value
-   * is normalized, written through the settings scope, and emits `theme/change`
+   * is normalized, written through the settings writer, and emits `theme/change`
    * when the normalized list differs.
    * @param role - font role.
    * @param value - comma-separated family names; a value without names restores the built-in stack.
@@ -325,23 +365,26 @@ export class ThemeRuntime {
     const list = normalizeFontFamily(value)
     if (this.fontFamilies[role] === list) return
     this.fontFamilies = Object.freeze({ ...this.fontFamilies, [role]: list })
-    this.write(() => this.host.set(FONT_FAMILY_FIELDS[role], list))
+    this.write(() => this.writer.set(FONT_FAMILY_FIELDS[role], list))
     this.publish()
   }
 
-  /** Queue one settings write, then adopt the durable section once no own write remains. */
+  /** Queue one settings write; synced updates and refused writes defer adoption until no own write remains. */
   private write(operation: () => Promise<boolean>): void {
     this.pendingWrites += 1
-    void operation().finally(() => {
+    let accepted = false
+    void operation().then((result) => { accepted = result }).finally(() => {
       this.pendingWrites -= 1
-      this.adopt()
+      if (!accepted) this.adoptPending = true
+      if (this.pendingWrites === 0 && this.adoptPending) this.adopt()
     })
   }
 
-  /** Adopt the scope's accepted durable preference without writing it back. */
+  /** Adopt the latest Host-synced preferences without writing them back; deferred while own writes are pending. */
   private adopt(): void {
     if (this.pendingWrites > 0) return
-    const section = this.host.getSnapshot().value
+    this.adoptPending = false
+    const section = this.readSynced()
     if (section === undefined) return
     const fontFamilies = durableFontFamilies(section)
     const fontSizes = sectionFontSizes(section)
@@ -351,6 +394,35 @@ export class ThemeRuntime {
     this.fontSizes = fontSizes
     this.fontFamilies = fontFamilies
     this.publish()
+  }
+
+  /**
+   * Read the Host-synced fields as one settings section. All fields absent
+   * keeps the current (at construction, boot) state; once any field arrives,
+   * absent fields use the Host schema defaults.
+   */
+  private readSynced(): ThemeSettings | undefined {
+    const config = this.config
+    if (config === undefined) return undefined
+    const values = {
+      preference: config.preference.get(),
+      fontSize: config.fontSize.get(),
+      codeFontSize: config.codeFontSize.get(),
+      terminalFontSize: config.terminalFontSize.get(),
+      textFontFamily: config.textFontFamily.get(),
+      codeFontFamily: config.codeFontFamily.get(),
+      terminalFontFamily: config.terminalFontFamily.get(),
+    }
+    if (Object.values(values).every(value => value === undefined)) return undefined
+    return {
+      preference: values.preference ?? ABSENT_THEME_SETTINGS.preference,
+      fontSize: values.fontSize ?? ABSENT_THEME_SETTINGS.fontSize,
+      codeFontSize: values.codeFontSize ?? ABSENT_THEME_SETTINGS.codeFontSize,
+      terminalFontSize: values.terminalFontSize ?? ABSENT_THEME_SETTINGS.terminalFontSize,
+      textFontFamily: values.textFontFamily ?? ABSENT_THEME_SETTINGS.textFontFamily,
+      codeFontFamily: values.codeFontFamily ?? ABSENT_THEME_SETTINGS.codeFontFamily,
+      terminalFontFamily: values.terminalFontFamily ?? ABSENT_THEME_SETTINGS.terminalFontFamily,
+    }
   }
 
   /**
@@ -451,7 +523,7 @@ export class ThemeRuntime {
   }
 }
 
-/** Preserve the Host boot palette while the settings scope is loading. */
+/** Preserve the Host boot palette until Host-synced values arrive. */
 function bootstrapPreference(): ThemePreference {
   /* v8 ignore next -- documentless client compositions have no boot injection */
   if (typeof document === 'undefined') return DEFAULT_PREFERENCE
@@ -464,7 +536,7 @@ function bootstrapPreference(): ThemePreference {
  * ran, so the initial snapshot matches first paint and ui-layout's presenter
  * does not flash the schema defaults while the settings read is in flight.
  * Non-browser runs, mounts without the boot script, and out-of-range values
- * fall back to each role's default; the durable settings adoption still lands afterwards.
+ * fall back to each role's default; synced settings adoption still lands afterwards.
  */
 function bootstrapFontSizes(): FontSizes {
   /* v8 ignore next -- needs a documentless run (node e2e booting the client tree), not constructible under jsdom */
@@ -488,7 +560,7 @@ function bootstrapFontFamilies(): FontFamilies {
   })
 }
 
-/** Normalized font lists from one accepted settings section (hand-edited documents may hold raw input). */
+/** Normalized font lists from one Host-synced settings section (hand-edited documents may hold raw input). */
 function durableFontFamilies(section: ThemeSettings): FontFamilies {
   return Object.freeze({
     text: normalizeFontFamily(section.textFontFamily),
@@ -600,9 +672,10 @@ function installFontSizeShortcuts(ctx: ClientContext, adjust: (delta: 1 | -1) =>
 }
 
 /**
- * Required services: settings transport plus slots/locale for the Appearance
- * row. `remote` carries the forwarded settings invalidation that
- * `ctx.configForms.get(entryId)` subscribes to on this context.
+ * Required services: slots and locale for the Appearance row, plus the
+ * settings transport (`remote` and `configForms`) for preference writes.
+ * Runtime preferences arrive through the Host-synced Config argument rather
+ * than from configForms.
  */
 export const inject = ['slots', 'locale', 'remote', 'configForms']
 
@@ -613,12 +686,15 @@ export const inject = ['slots', 'locale', 'remote', 'configForms']
  * Desktop font-size shortcuts share all three font-size settings when the
  * keyboard service is available.
  * @param ctx - client cordis context.
+ * @param config - Host-synced theme preferences, read at construction and
+ * followed live; omit in standalone compositions without a Host Config.
  */
-export function apply(ctx: ClientContext): void {
+export function apply(ctx: ClientContext, config?: SyncedConfig<ThemeConfig>): void {
   installThemeStyles(ctx)
   ctx.effect(() => ctx.locale.register(SETTINGS_NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-theme: settings row dictionaries')
-  const host = ctx.configForms.get<ThemeSettings>(THEME_SETTINGS_NAMESPACE)
-  const theme = new ThemeRuntime(ctx, host)
+  // Runtime reads follow the synced Config; configForms serves only writes.
+  const writer = ctx.configForms.get<ThemeSettings>(THEME_SETTINGS_NAMESPACE)
+  const theme = new ThemeRuntime(ctx, writer, config)
   // Published before the service, so a plugin that injects `theme` always finds `useTheme`.
   ctx.slots.provideRoot({
     hooks: {

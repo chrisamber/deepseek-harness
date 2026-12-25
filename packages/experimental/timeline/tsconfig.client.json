@@ -15,7 +15,8 @@
     "src/policy.ts",
     "src/protocol.ts",
     "src/records.ts",
-    "src/tasks.ts"
+    "src/tasks.ts",
+    "src/types.ts"
   ],
   "references": [
     {
@@ -26,6 +27,9 @@
     },
     {
       "path": "../../api/session-controller/tsconfig.client.json"
+    },
+    {
+      "path": "../../client/config"
     },
     {
       "path": "../../client/connection/tsconfig.client.json"

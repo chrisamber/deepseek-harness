@@ -2,7 +2,9 @@
 /** Account state updates continue after default-model initialization refuses. */
 import { expect, it, vi, afterEach } from 'vitest'
 import type { AccountView, SignInAttemptId } from '@deepseek-ai/dsh-deepseek-account/types'
+import { syncedConfig } from '@deepseek-ai/dsh-client-test-runtime'
 import { apply, type AccountSectionInjected } from '../src/client/index.ts'
+import type { AccountConfig } from '../src/types.ts'
 
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs() })
 
@@ -32,6 +34,7 @@ it.each(['accepted', 'refused', 'disconnected', 'pending'] as const)('initialize
     on: () => () => {}, provide: () => {}, emit: () => {}, parallel: async () => [],
     effect: (install: () => (() => void) | undefined) => { const dispose = install(); if (dispose) disposers.push(dispose) },
     locale: { register: () => () => {}, bind: () => (key: string) => key, getSnapshot: () => ({ active: 'en' }) },
+    config: { resolveConfigByPackage: () => undefined },
     configForms: {
       get: () => ({ subscribe: () => () => {}, getSnapshot: () => ({ status: 'loading', value: undefined }) }),
       describe: () => ({ subscribe: () => () => {}, getSnapshot: () => ({ error: null }) }),
@@ -74,7 +77,7 @@ it.each(['accepted', 'refused', 'disconnected', 'pending'] as const)('initialize
     },
   }
   try {
-    apply(ctx as never)
+    apply(ctx as never, syncedConfig<AccountConfig>({}))
     await done.promise
     expect(initializeDefaultModel).toHaveBeenCalledExactlyOnceWith()
     expect(getNotifications).not.toHaveBeenCalled()

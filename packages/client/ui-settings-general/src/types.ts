@@ -1,4 +1,11 @@
-/** Type-only Electron update declarations shared by the settings UI and Desktop compatibility checks. */
+/** Type-only declarations shared by the settings UI, Host Config and Desktop compatibility checks. */
+import type { Volatile } from '@deepseek-ai/cordis'
+
+/** Runtime preferences projected to the browser. */
+export interface SettingsGeneralConfig {
+  /** Last acknowledged welcome notice version. */
+  welcomeNoticeVersion: Volatile<string | undefined>
+}
 
 /** Classified failure copy selected by the Web locale without exposing raw updater diagnostics. */
 export type DesktopUpdateFailureKind =
